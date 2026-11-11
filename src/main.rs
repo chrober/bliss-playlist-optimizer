@@ -2202,7 +2202,7 @@ fn usage() -> &'static str {
 
 fn version_metadata_json() -> String {
     format!(
-        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{VERSION}\",\"core_api\":\"0.1\",\"progress_sidecar\":true,\"trusted_request\":true,\"genre_policy\":true,\"candidate_library_scope\":true,\"destination_blocks\":true,\"guidance_spi_v2\":true,\"fixed_gap_count_v1\":true,\"repeat_window_repair_v1\":true,\"duration_extension_v1\":true,\"automatic_improvement_v1\":true}}"
+        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{VERSION}\",\"core_api\":\"0.1\",\"progress_sidecar\":true,\"trusted_request\":true,\"genre_policy\":true,\"candidate_library_scope\":true,\"destination_blocks\":true,\"guidance_spi_v2\":true,\"fixed_gap_count_v1\":true,\"repeat_window_repair_v1\":true,\"duration_extension_v1\":true,\"automatic_improvement_v1\":true,\"bounded_signal_families_v1\":true}}"
     )
 }
 
@@ -8782,6 +8782,7 @@ mod tests {
         assert!(version_metadata_json().contains("\"repeat_window_repair_v1\":true"));
         assert!(version_metadata_json().contains("\"duration_extension_v1\":true"));
         assert!(version_metadata_json().contains("\"automatic_improvement_v1\":true"));
+        assert!(version_metadata_json().contains("\"bounded_signal_families_v1\":true"));
     }
 
     #[test]

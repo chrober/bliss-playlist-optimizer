@@ -820,6 +820,28 @@ fn aggregate_batch(
             .then_with(|| left.signal.channel.cmp(&right.signal.channel))
     });
     let observed = signals.len() as u64;
+    let mut family_weights = BTreeMap::<(String, String, String), f64>::new();
+    for item in &signals {
+        if item.signal.confidence <= 0.0 {
+            continue;
+        }
+        if weights
+            .target_by_provider_channel
+            .contains_key(&(item.provider_id.clone(), item.signal.channel.clone()))
+        {
+            continue;
+        }
+        if let Some(family) = signal_family(&item.signal) {
+            let key = (
+                item.provider_id.clone(),
+                item.signal.candidate_id.clone(),
+                family.to_owned(),
+            );
+            *family_weights.entry(key).or_default() += weights
+                .weight(&item.provider_id, &item.signal.channel)
+                .abs();
+        }
+    }
     let mut adjustment_by_candidate = BTreeMap::<usize, f64>::new();
     let mut applied = 0_u64;
     let mut contributions_by_candidate = BTreeMap::<usize, Vec<AppliedGuidanceContribution>>::new();
@@ -832,7 +854,23 @@ fn aggregate_batch(
             continue;
         };
         let policy_weight = weights.weight(&provider_id, &signal.channel);
-        let contribution = policy_weight * signal.score * signal.confidence;
+        let is_target = weights
+            .target_by_provider_channel
+            .contains_key(&(provider_id.clone(), signal.channel.clone()));
+        let denominator = (!is_target)
+            .then(|| signal_family(&signal))
+            .flatten()
+            .and_then(|family| {
+                family_weights.get(&(
+                    provider_id.clone(),
+                    signal.candidate_id.clone(),
+                    family.to_owned(),
+                ))
+            })
+            .copied()
+            .unwrap_or(1.0)
+            .max(1.0);
+        let contribution = policy_weight * signal.score * signal.confidence / denominator;
         if contribution != 0.0 {
             applied += 1;
             *adjustment_by_candidate.entry(candidate).or_default() += contribution;
@@ -861,6 +899,21 @@ fn aggregate_batch(
         applied,
         diagnostics: Vec::new(),
     }
+}
+
+fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
+    signal
+        .observation
+        .as_ref()?
+        .get("guidance_family_v1")?
+        .as_str()
+        .filter(|family| {
+            !family.is_empty()
+                && family.len() <= 64
+                && family
+                    .bytes()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_')
+        })
 }
 
 #[cfg(test)]
@@ -1151,6 +1204,89 @@ mod tests {
         assert!((contributions[0].contribution - 0.2).abs() < f64::EPSILON);
         assert_eq!(contributions[1].channel, "lastfm_track");
         assert!((contributions[1].contribution - 0.4).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn provider_declared_signal_families_bound_overlapping_observations() {
+        let make = |channel: &str, family: Option<&str>, score: f64| ProviderSignal {
+            provider_id: "example-provider".to_owned(),
+            signal: GuidanceSignal {
+                candidate_id: "candidate".to_owned(),
+                channel: channel.to_owned(),
+                scope: GuidanceScope::Global,
+                score,
+                confidence: 1.0,
+                rationale: None,
+                observed_at: None,
+                observation: family.map(|family| serde_json::json!({"guidance_family_v1":family})),
+            },
+        };
+        let weights = GuidanceWeights::from_policy(&["track", "album", "artist"].map(|channel| {
+            GuidancePolicyEntry {
+                provider_id: "example-provider".to_owned(),
+                channel: channel.to_owned(),
+                weight: 0.8,
+                target_percent: None,
+            }
+        }));
+        let index = BTreeMap::from([("candidate".to_owned(), 0)]);
+        let single = aggregate_batch(
+            vec![make("track", Some("listening"), 0.5)],
+            &weights,
+            &index,
+        );
+        assert!((single.adjustment_by_candidate[&0] - 0.4).abs() < 1e-12);
+        let batch = aggregate_batch(
+            vec![
+                make("track", Some("listening"), 1.0),
+                make("album", Some("listening"), 1.0),
+                make("artist", Some("listening"), -1.0),
+            ],
+            &weights,
+            &index,
+        );
+        assert!((batch.adjustment_by_candidate[&0] - 1.0 / 3.0).abs() < 1e-12);
+        let reported: f64 = batch.contributions_by_candidate[&0]
+            .iter()
+            .map(|entry| entry.contribution)
+            .sum();
+        assert!((reported - batch.adjustment_by_candidate[&0]).abs() < 1e-12);
+        let unrelated = aggregate_batch(
+            vec![make("track", None, 0.2), make("album", None, 0.2)],
+            &weights,
+            &index,
+        );
+        assert!((unrelated.adjustment_by_candidate[&0] - 0.32).abs() < 1e-12);
+        let target_weights = GuidanceWeights::from_policy(&[
+            GuidancePolicyEntry {
+                provider_id: "example-provider".to_owned(),
+                channel: "track".to_owned(),
+                weight: 0.8,
+                target_percent: None,
+            },
+            GuidancePolicyEntry {
+                provider_id: "example-provider".to_owned(),
+                channel: "album".to_owned(),
+                weight: 1.0,
+                target_percent: Some(75),
+            },
+        ]);
+        let target_batch = aggregate_batch(
+            vec![
+                make("track", Some("listening"), 0.5),
+                make("album", Some("listening"), 0.1),
+            ],
+            &target_weights,
+            &index,
+        );
+        let track = target_batch.contributions_by_candidate[&0]
+            .iter()
+            .find(|item| item.channel == "track")
+            .unwrap();
+        assert!(
+            (track.contribution - 0.4).abs() < 1e-12,
+            "target-share policies must not dilute bounded family members"
+        );
     }
 
     #[test]
