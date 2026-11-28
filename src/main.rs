@@ -9187,10 +9187,23 @@ mod tests {
                 total: Some(7),
             },
         );
-        thread::sleep(Duration::from_millis(30));
+        // A busy test runner may not schedule the heartbeat within 30 ms.
+        // Wait for an actual complete progress artifact, with a bounded timeout.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let progress: Value = loop {
+            if let Ok(bytes) = fs::read(&progress_path) {
+                if let Ok(progress) = serde_json::from_slice(&bytes) {
+                    break progress;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "heartbeat did not publish progress"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
         drop(heartbeat);
 
-        let progress: Value = serde_json::from_slice(&fs::read(&progress_path).unwrap()).unwrap();
         assert_eq!(progress["stage"], "bridge_selection");
         assert_eq!(
             progress["msg"],
