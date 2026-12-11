@@ -24,7 +24,8 @@ for line in sys.stdin:
             'type': 'scores', 'provider_id': 'mixed-provider', 'request_id': request['request_id'], 'diagnostics': {},
             'signals': [
                 {'candidate_id': candidate['candidate_id'], 'channel': channel, 'scope': scope,
-                 'score': 0.5, 'confidence': 1.0}
+                 'score': 0.5, 'confidence': 1.0,
+                 'explanations': [{'message_key': 'fixture_match', 'parameters': {'count': 2}}]}
                 for candidate in request['candidates'] for channel in channels
             ],
         }

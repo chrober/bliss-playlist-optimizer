@@ -10280,6 +10280,7 @@ mod tests {
                 (
                     candidate,
                     vec![guidance::AppliedGuidanceContribution {
+                        explanations: Vec::new(),
                         provider_id: "lastfm-guidance".to_owned(),
                         channel: "lastfm_artist".to_owned(),
                         scope: bliss_playlist_guidance_spi::GuidanceScope::Global,

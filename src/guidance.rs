@@ -9,8 +9,9 @@
 use bliss_playlist_guidance_spi::policy::{target_share_multiplier, GuidancePolicyEntry};
 use bliss_playlist_guidance_spi::{
     Anchor, ArtifactDescriptor, Candidate, Diagnostics, GuidanceRequest, GuidanceResponse,
-    GuidanceScope, GuidanceSignal, Manifest, ResourceDescriptor, ScoreContext, V3GuidanceRequest,
-    V3NegotiationReport, PROTOCOL_NAME, SPI_VERSION, V3_PROTOCOL_NAME, V3_SPI_VERSION,
+    GuidanceScope, GuidanceSignal, Manifest, ResourceDescriptor, ScoreContext, V3Explanation,
+    V3GuidanceRequest, V3NegotiationReport, PROTOCOL_NAME, SPI_VERSION, V3_PROTOCOL_NAME,
+    V3_SPI_VERSION,
 };
 #[cfg(test)]
 use bliss_playlist_guidance_spi::{Capability, ChannelDescriptor};
@@ -276,6 +277,7 @@ impl GuidanceWeights {
 struct ProviderSignal {
     provider_id: String,
     signal: GuidanceSignal,
+    explanations: Vec<V3Explanation>,
 }
 
 /// A provider signal that survived policy weighting and changed an already
@@ -292,6 +294,8 @@ pub(crate) struct AppliedGuidanceContribution {
     pub contribution: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub explanations: Vec<V3Explanation>,
 }
 
 #[allow(dead_code)] // Consumed by the Task 5 shared planner boundary.
@@ -641,6 +645,7 @@ impl Session {
                     .map(|signal| ProviderSignal {
                         provider_id: manifest.provider_id.clone(),
                         signal,
+                        explanations: Vec::new(),
                     })
                     .collect())
             }
@@ -723,15 +728,6 @@ impl Session {
                 &prepare, &score, &response, report,
             )
             .map_err(str::to_owned)?;
-            if response
-                .signals
-                .iter()
-                .any(|signal| !signal.explanations.is_empty())
-            {
-                return Err(
-                    "v3 structured explanations are not yet supported by optimizer results".into(),
-                );
-            }
             retain_log_events(&mut self.log_events_v1, &response.diagnostics);
             self.score_batches += 1;
             self.returned_signals += response.signals.len() as u64;
@@ -742,6 +738,7 @@ impl Session {
                 .map(|signal| ProviderSignal {
                     provider_id: self.configured_id.clone(),
                     signal: signal.signal,
+                    explanations: signal.explanations,
                 })
                 .collect();
             self.accepted_signals += accepted.len() as u64;
@@ -1131,6 +1128,7 @@ fn aggregate_batch(
         let ProviderSignal {
             provider_id,
             signal,
+            explanations,
         } = provider_signal;
         let Some(candidate) = candidate_index.get(&signal.candidate_id).copied() else {
             continue;
@@ -1168,6 +1166,7 @@ fn aggregate_batch(
                     policy_weight,
                     contribution,
                     rationale: signal.rationale,
+                    explanations,
                 });
         }
     }
@@ -1311,6 +1310,12 @@ mod tests {
             BTreeSet::from(["edge_only", "global_only", "both"])
         );
         assert_eq!(batch.observed, 3, "{:?}", batch.diagnostics);
+        let contribution = serde_json::to_value(&batch.contributions_by_candidate[&0][0]).unwrap();
+        assert_eq!(
+            contribution["explanations"][0]["message_key"],
+            "fixture_match"
+        );
+        assert_eq!(contribution["explanations"][0]["parameters"]["count"], 2);
     }
 
     #[test]
@@ -1464,6 +1469,7 @@ mod tests {
             .expect("provider signals are an array")
             .iter()
             .map(|entry| ProviderSignal {
+                explanations: Vec::new(),
                 provider_id: entry["provider_id"]
                     .as_str()
                     .expect("provider ID is a string")
@@ -1614,6 +1620,7 @@ mod tests {
     fn aggregation_combines_weighted_channels_with_a_stable_cap() {
         let signals = vec![
             ProviderSignal {
+                explanations: Vec::new(),
                 provider_id: "lastfm-guidance".to_owned(),
                 signal: GuidanceSignal {
                     candidate_id: "bliss-row-2".to_owned(),
@@ -1627,6 +1634,7 @@ mod tests {
                 },
             },
             ProviderSignal {
+                explanations: Vec::new(),
                 provider_id: "lastfm-guidance".to_owned(),
                 signal: GuidanceSignal {
                     candidate_id: "bliss-row-2".to_owned(),
@@ -1674,6 +1682,7 @@ mod tests {
     #[test]
     fn provider_declared_signal_families_bound_overlapping_observations() {
         let make = |channel: &str, family: Option<&str>, score: f64| ProviderSignal {
+            explanations: Vec::new(),
             provider_id: "example-provider".to_owned(),
             signal: GuidanceSignal {
                 candidate_id: "candidate".to_owned(),
@@ -1765,6 +1774,7 @@ mod tests {
         let contributions = BTreeMap::from([(
             2_usize,
             vec![AppliedGuidanceContribution {
+                explanations: Vec::new(),
                 provider_id: "lastfm-guidance".to_owned(),
                 channel: "lastfm_track".to_owned(),
                 scope: GuidanceScope::Global,
@@ -1795,6 +1805,7 @@ mod tests {
         let contributions = BTreeMap::from([(
             2_usize,
             vec![AppliedGuidanceContribution {
+                explanations: Vec::new(),
                 provider_id: "lastfm-guidance".to_owned(),
                 channel: "lastfm_track".to_owned(),
                 scope: GuidanceScope::Global,
@@ -1823,6 +1834,7 @@ mod tests {
         let contributions = BTreeMap::from([(
             2_usize,
             vec![AppliedGuidanceContribution {
+                explanations: Vec::new(),
                 provider_id: "lastfm-guidance".to_owned(),
                 channel: "lastfm_artist".to_owned(),
                 scope: GuidanceScope::Global,
@@ -1847,6 +1859,7 @@ mod tests {
     #[test]
     fn aggregation_uses_provider_and_channel_as_the_policy_key() {
         let signals = vec![ProviderSignal {
+            explanations: Vec::new(),
             provider_id: "future-provider".to_owned(),
             signal: GuidanceSignal {
                 candidate_id: "bliss-row-2".to_owned(),

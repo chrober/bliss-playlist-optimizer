@@ -12,6 +12,24 @@ fn repository_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
+#[test]
+fn guidance_contribution_schema_accepts_bounded_structured_explanations() {
+    let root = read_json(&repository_path(
+        "schemas/bridge-analysis-artifact-v1.schema.json",
+    ));
+    let schema = serde_json::json!({"$schema": root["$schema"], "$defs": root["$defs"],
+        "$ref": "#/$defs/guidance_contribution"});
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut contribution = serde_json::json!({
+        "provider_id":"example", "channel":"rating", "scope":"global", "signal_score":0.5,
+        "confidence":1.0, "policy_weight":0.3, "contribution":0.15,
+        "explanations":[{"message_key":"rating_match", "parameters":{"rating":4}}]
+    });
+    assert!(validator.is_valid(&contribution));
+    contribution["explanations"][0]["parameters"]["rating"] = serde_json::json!({"unexpected":4});
+    assert!(!validator.is_valid(&contribution));
+}
+
 fn assert_no_empty_object_keys(value: &Value, path: &str) {
     match value {
         Value::Object(object) => {
