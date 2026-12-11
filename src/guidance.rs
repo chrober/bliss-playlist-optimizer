@@ -654,12 +654,12 @@ impl Session {
     fn score_v3(
         &mut self,
         request_id: &str,
-        context: ScoreContext,
+        mut context: ScoreContext,
         candidates: Vec<Candidate>,
     ) -> Result<Vec<ProviderSignal>, String> {
         use bliss_playlist_guidance_spi::{negotiation::ChannelStatus, V3Candidate};
         let state = self.v3.as_ref().ok_or("v3 provider is not prepared")?;
-        let report = state
+        let mut report = state
             .reports
             .iter()
             .find(|report| report.scope == context.scope)
@@ -678,7 +678,31 @@ impl Session {
                 .get(&entry.channel)
                 .is_some_and(|status| status.status == ChannelStatus::Active)
         }) {
-            return Ok(vec![]);
+            if context.scope != GuidanceScope::Edge {
+                return Ok(vec![]);
+            }
+            report = state
+                .reports
+                .iter()
+                .find(|report| report.scope == GuidanceScope::Global)
+                .ok_or("v3 global score scope was not negotiated")?
+                .clone();
+            if !selected_channels.iter().any(|entry| {
+                report
+                    .channels
+                    .get(&entry.channel)
+                    .is_some_and(|status| status.status == ChannelStatus::Active)
+            }) {
+                return Ok(vec![]);
+            }
+            context.scope = GuidanceScope::Global;
+            context.left_anchor_id = None;
+            context.right_anchor_id = None;
+            if let V3GuidanceRequest::Prepare { anchors, .. } = &prepare {
+                context
+                    .context_track_ids
+                    .retain(|id| anchors.iter().any(|anchor| anchor.anchor_id == *id));
+            }
         }
         let score = V3GuidanceRequest::Score {
             spi_version: V3_SPI_VERSION,
@@ -1148,7 +1172,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires BLISS_V3_LIBRARY_SIGNALS pointing to the built v3 provider"]
-    fn optimizer_scores_real_v3_provider_and_skips_unsupported_edge_scope() {
+    fn optimizer_applies_global_v3_guidance_during_edge_scoring() {
         use sha2::{Digest, Sha256};
         let provider = std::env::var("BLISS_V3_LIBRARY_SIGNALS").unwrap();
         let dir = std::env::temp_dir().join(format!("optimizer-v3-{}", std::process::id()));
@@ -1173,7 +1197,11 @@ mod tests {
             target_percent: None,
         }];
         let mut host = GuidanceHost::start(&[config]);
-        host.prepare("job", vec![], &policy);
+        let anchors: Vec<Anchor> = serde_json::from_value(serde_json::json!([
+            {"anchor_id":"left","candidate_id":"left"}, {"anchor_id":"right","candidate_id":"right"}
+        ]))
+        .unwrap();
+        host.prepare("job", anchors, &policy);
         assert_eq!(
             host.diagnostics[0].state, "prepared",
             "{:?}",
@@ -1202,10 +1230,16 @@ mod tests {
             .any(|value| *value != 0.0));
         let edge = ScoreContext {
             scope: GuidanceScope::Edge,
-            ..context.clone()
+            left_anchor_id: Some("left".into()),
+            right_anchor_id: Some("right".into()),
+            context_track_ids: vec![
+                "left".into(),
+                "right".into(),
+                "newly-selected-candidate".into(),
+            ],
         };
-        let skipped = host.score("edge", edge, candidates.clone(), &weights, &index);
-        assert_eq!(skipped.observed, 0);
+        let edge_batch = host.score("edge", edge, candidates.clone(), &weights, &index);
+        assert_eq!(edge_batch.observed, 2, "{:?}", edge_batch.diagnostics);
         let again = host.score("again", context, candidates, &weights, &index);
         assert_eq!(again.observed, 2, "{:?}", again.diagnostics);
         drop(host);
