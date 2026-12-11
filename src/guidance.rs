@@ -654,17 +654,18 @@ impl Session {
     fn score_v3(
         &mut self,
         request_id: &str,
-        mut context: ScoreContext,
+        context: ScoreContext,
         candidates: Vec<Candidate>,
     ) -> Result<Vec<ProviderSignal>, String> {
-        use bliss_playlist_guidance_spi::{negotiation::ChannelStatus, V3Candidate};
+        use bliss_playlist_guidance_spi::V3Candidate;
         let state = self.v3.as_ref().ok_or("v3 provider is not prepared")?;
-        let mut report = state
+        if !state
             .reports
             .iter()
-            .find(|report| report.scope == context.scope)
-            .ok_or("v3 score scope was not negotiated")?
-            .clone();
+            .any(|report| report.scope == context.scope)
+        {
+            return Err("v3 score scope was not negotiated".into());
+        }
         let prepare = state.prepare.clone();
         let V3GuidanceRequest::Prepare {
             selected_channels, ..
@@ -672,82 +673,117 @@ impl Session {
         else {
             return Err("invalid v3 preparation".into());
         };
-        if !selected_channels.iter().any(|entry| {
-            report
-                .channels
-                .get(&entry.channel)
-                .is_some_and(|status| status.status == ChannelStatus::Active)
-        }) {
-            if context.scope != GuidanceScope::Edge {
-                return Ok(vec![]);
-            }
-            report = state
-                .reports
-                .iter()
-                .find(|report| report.scope == GuidanceScope::Global)
-                .ok_or("v3 global score scope was not negotiated")?
-                .clone();
-            if !selected_channels.iter().any(|entry| {
-                report
-                    .channels
-                    .get(&entry.channel)
-                    .is_some_and(|status| status.status == ChannelStatus::Active)
-            }) {
-                return Ok(vec![]);
-            }
-            context.scope = GuidanceScope::Global;
-            context.left_anchor_id = None;
-            context.right_anchor_id = None;
-            if let V3GuidanceRequest::Prepare { anchors, .. } = &prepare {
-                context
-                    .context_track_ids
-                    .retain(|id| anchors.iter().any(|anchor| anchor.anchor_id == *id));
-            }
-        }
-        let score = V3GuidanceRequest::Score {
-            spi_version: V3_SPI_VERSION,
-            request_id: request_id.into(),
-            context,
-            candidates: candidates
-                .into_iter()
-                .map(|candidate| V3Candidate {
-                    candidate,
-                    identities: vec![],
-                })
-                .collect(),
-        };
-        let encoded = serde_json::to_string(&score).map_err(|error| error.to_string())?;
-        bliss_playlist_guidance_spi::decode_v3_request(&encoded)
-            .map_err(|error| format!("invalid v3 score request: {error}"))?;
-        let line = self.request_raw(&score)?;
-        let response = bliss_playlist_guidance_spi::decode_v3_scores(&line)
-            .map_err(|error| format!("invalid v3 score response: {error}"))?;
-        bliss_playlist_guidance_spi::validate_v3_score_exchange(
-            &prepare, &score, &response, &report,
-        )
-        .map_err(str::to_owned)?;
-        if response
-            .signals
+        let selected = selected_channels
             .iter()
-            .any(|signal| !signal.explanations.is_empty())
-        {
-            return Err(
-                "v3 structured explanations are not yet supported by optimizer results".into(),
-            );
+            .map(|entry| entry.channel.clone())
+            .collect();
+        let batches = v3_score_batches(&state.reports, &context.scope, &selected);
+        let reports = state.reports.clone();
+        let mut combined = Vec::new();
+        for (index, (scope, accepted_channels)) in batches.into_iter().enumerate() {
+            let report = reports
+                .iter()
+                .find(|report| report.scope == scope)
+                .ok_or("v3 score scope was not negotiated")?;
+            let mut batch_context = context.clone();
+            batch_context.scope = scope;
+            if batch_context.scope == GuidanceScope::Global {
+                batch_context.left_anchor_id = None;
+                batch_context.right_anchor_id = None;
+                if let V3GuidanceRequest::Prepare { anchors, .. } = &prepare {
+                    batch_context
+                        .context_track_ids
+                        .retain(|id| anchors.iter().any(|anchor| anchor.anchor_id == *id));
+                }
+            }
+            let score = V3GuidanceRequest::Score {
+                spi_version: V3_SPI_VERSION,
+                request_id: if index == 0 {
+                    request_id.into()
+                } else {
+                    format!("{request_id}-global")
+                },
+                context: batch_context,
+                candidates: candidates
+                    .iter()
+                    .cloned()
+                    .map(|candidate| V3Candidate {
+                        candidate,
+                        identities: vec![],
+                    })
+                    .collect(),
+            };
+            let encoded = serde_json::to_string(&score).map_err(|error| error.to_string())?;
+            bliss_playlist_guidance_spi::decode_v3_request(&encoded)
+                .map_err(|error| format!("invalid v3 score request: {error}"))?;
+            let line = self.request_raw(&score)?;
+            let response = bliss_playlist_guidance_spi::decode_v3_scores(&line)
+                .map_err(|error| format!("invalid v3 score response: {error}"))?;
+            bliss_playlist_guidance_spi::validate_v3_score_exchange(
+                &prepare, &score, &response, report,
+            )
+            .map_err(str::to_owned)?;
+            if response
+                .signals
+                .iter()
+                .any(|signal| !signal.explanations.is_empty())
+            {
+                return Err(
+                    "v3 structured explanations are not yet supported by optimizer results".into(),
+                );
+            }
+            retain_log_events(&mut self.log_events_v1, &response.diagnostics);
+            self.score_batches += 1;
+            self.returned_signals += response.signals.len() as u64;
+            let accepted: Vec<_> = response
+                .signals
+                .into_iter()
+                .filter(|signal| accepted_channels.contains(&signal.signal.channel))
+                .map(|signal| ProviderSignal {
+                    provider_id: self.configured_id.clone(),
+                    signal: signal.signal,
+                })
+                .collect();
+            self.accepted_signals += accepted.len() as u64;
+            combined.extend(accepted);
         }
-        retain_log_events(&mut self.log_events_v1, &response.diagnostics);
-        self.score_batches += 1;
-        self.returned_signals += response.signals.len() as u64;
-        self.accepted_signals += response.signals.len() as u64;
-        Ok(response
-            .signals
-            .into_iter()
-            .map(|signal| ProviderSignal {
-                provider_id: self.configured_id.clone(),
-                signal: signal.signal,
-            })
-            .collect())
+        Ok(combined)
     }
+}
+
+fn v3_score_batches(
+    reports: &[V3NegotiationReport],
+    requested_scope: &GuidanceScope,
+    selected: &BTreeSet<String>,
+) -> Vec<(GuidanceScope, BTreeSet<String>)> {
+    use bliss_playlist_guidance_spi::negotiation::ChannelStatus;
+    let active = |scope: &GuidanceScope| -> BTreeSet<String> {
+        reports
+            .iter()
+            .find(|report| &report.scope == scope)
+            .into_iter()
+            .flat_map(|report| report.channels.iter())
+            .filter(|(channel, diagnostic)| {
+                selected.contains(*channel) && diagnostic.status == ChannelStatus::Active
+            })
+            .map(|(channel, _)| channel.clone())
+            .collect()
+    };
+    let primary = active(requested_scope);
+    let mut result = Vec::new();
+    if !primary.is_empty() {
+        result.push((requested_scope.clone(), primary.clone()));
+    }
+    if *requested_scope == GuidanceScope::Edge {
+        let global = active(&GuidanceScope::Global)
+            .difference(&primary)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !global.is_empty() {
+            result.push((GuidanceScope::Global, global));
+        }
+    }
+    result
 }
 
 impl Drop for Session {
@@ -1169,6 +1205,113 @@ mod tests {
         saturating_time_signal, GuidancePolicyEntry, HostPolicyKind,
     };
     use serde_json::Value;
+
+    #[test]
+    fn v3_edge_scoring_keeps_global_only_channels_without_double_counting() {
+        use bliss_playlist_guidance_spi::negotiation::{ChannelDiagnostic, ChannelStatus};
+        let report = |scope, active: &[&str]| V3NegotiationReport {
+            provider_id: "example".into(),
+            scope,
+            channels: active
+                .iter()
+                .map(|name| {
+                    (
+                        (*name).into(),
+                        ChannelDiagnostic {
+                            status: ChannelStatus::Active,
+                            reason: None,
+                            details: vec![],
+                        },
+                    )
+                })
+                .collect(),
+            selected_channels: BTreeMap::new(),
+        };
+        let reports = vec![
+            report(GuidanceScope::Edge, &["edge_only", "both"]),
+            report(GuidanceScope::Global, &["global_only", "both"]),
+        ];
+        let selected = ["edge_only", "global_only", "both"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let batches = v3_score_batches(&reports, &GuidanceScope::Edge, &selected);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].0, GuidanceScope::Edge);
+        assert_eq!(
+            batches[0].1,
+            BTreeSet::from(["edge_only".into(), "both".into()])
+        );
+        assert_eq!(batches[1].0, GuidanceScope::Global);
+        assert_eq!(batches[1].1, BTreeSet::from(["global_only".into()]));
+        let global = v3_score_batches(&reports, &GuidanceScope::Global, &selected);
+        assert_eq!(global.len(), 1);
+        assert_eq!(
+            global[0].1,
+            BTreeSet::from(["global_only".into(), "both".into()])
+        );
+        let only_global = BTreeSet::from(["global_only".into()]);
+        let fallback = v3_score_batches(&reports, &GuidanceScope::Edge, &only_global);
+        assert_eq!(fallback, vec![(GuidanceScope::Global, only_global)]);
+        assert!(v3_score_batches(&reports, &GuidanceScope::Edge, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn v3_mixed_scope_provider_contributes_edge_and_global_signals() {
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-mixed-provider.py");
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"mixed-provider", "program":"python", "args":[provider], "spi_version":3,
+            "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000
+        }))
+        .unwrap();
+        let policy: Vec<_> = ["edge_only", "global_only", "both"]
+            .into_iter()
+            .map(|channel| GuidancePolicyEntry {
+                provider_id: "mixed-provider".into(),
+                channel: channel.into(),
+                weight: 0.1,
+                target_percent: None,
+            })
+            .collect();
+        let mut host = GuidanceHost::start(&[config]);
+        let anchors: Vec<Anchor> = serde_json::from_value(serde_json::json!([
+            {"anchor_id":"left","candidate_id":"left"},
+            {"anchor_id":"right","candidate_id":"right"}
+        ]))
+        .unwrap();
+        host.prepare("job", anchors, &policy);
+        assert_eq!(
+            host.diagnostics[0].state, "prepared",
+            "{:?}",
+            host.diagnostics
+        );
+        let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
+            {"candidate_id":"track-a"}
+        ]))
+        .unwrap();
+        let batch = host.score(
+            "mixed",
+            ScoreContext {
+                scope: GuidanceScope::Edge,
+                left_anchor_id: Some("left".into()),
+                right_anchor_id: Some("right".into()),
+                context_track_ids: vec![],
+            },
+            candidates,
+            &GuidanceWeights::from_policy(&policy),
+            &BTreeMap::from([("track-a".into(), 0)]),
+        );
+        let channels: BTreeSet<_> = batch.contributions_by_candidate[&0]
+            .iter()
+            .map(|item| item.channel.as_str())
+            .collect();
+        assert_eq!(
+            channels,
+            BTreeSet::from(["edge_only", "global_only", "both"])
+        );
+        assert_eq!(batch.observed, 3, "{:?}", batch.diagnostics);
+    }
 
     #[test]
     #[ignore = "requires BLISS_V3_LIBRARY_SIGNALS pointing to the built v3 provider"]
