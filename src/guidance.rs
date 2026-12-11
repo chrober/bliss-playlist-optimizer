@@ -431,6 +431,10 @@ impl Session {
     fn describe(&mut self) -> Result<Manifest, String> {
         let response = self.request(&GuidanceRequest::Describe {
             spi_version: SPI_VERSION,
+            protocol: None,
+            supported_scopes: None,
+            supported_host_policies: None,
+            preparation_capabilities: None,
         })?;
         let GuidanceResponse::Manifest(manifest) = response else {
             return Err("guidance addon did not return a manifest".to_owned());
