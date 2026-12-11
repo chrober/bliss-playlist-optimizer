@@ -1395,6 +1395,149 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires BLISS_V3_LASTFM and BLISS_V3_LISTENBRAINZ native binaries"]
+    fn optimizer_scores_two_real_v3_similarity_providers_together() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let lastfm = std::env::var("BLISS_V3_LASTFM").unwrap();
+        let listenbrainz = std::env::var("BLISS_V3_LISTENBRAINZ").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match server.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut request = [0; 4096];
+                        assert!(stream.read(&mut request).unwrap() > 0);
+                        let body = r#"[{"artist_mbid":"related-artist","name":"Related Artist","score":100}]"#;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("mock ListenBrainz server: {error}"),
+                }
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("optimizer-v3-similarity-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let artifact = dir.join("evidence.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"edges":[
+            {"source":{"kind":"track","id":"seed"},"resolved_candidate_id":"candidate",
+             "raw_score":0.9,"identity_confidence":0.8}
+        ]}))
+        .unwrap();
+        std::fs::write(&artifact, &bytes).unwrap();
+        let configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
+            {"id":"lastfm-guidance","program":lastfm,"spi_version":3,"timeout_ms":10000,
+             "options":{"acquisition_mode":"artifact"},"artifacts":[{"kind":"resolved-lastfm-evidence-v1",
+             "path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))}],"resources":[]},
+            {"id":"listenbrainz-guidance","program":listenbrainz,"spi_version":3,"timeout_ms":10000,
+             "options":{"acquisition_mode":"listenbrainz","api_endpoint":endpoint,"store_path":dir.join("listenbrainz.sqlite"),
+                "request_deadline_ms":5000,"max_concurrent_requests":1},"artifacts":[],"resources":[]}
+        ])).unwrap();
+        let policies: Vec<_> = [
+            ("lastfm-guidance", "lastfm_track"),
+            ("listenbrainz-guidance", "listenbrainz_artist"),
+        ]
+        .into_iter()
+        .map(|(provider, channel)| GuidancePolicyEntry {
+            provider_id: provider.into(),
+            channel: channel.into(),
+            weight: 0.2,
+            target_percent: None,
+        })
+        .collect();
+        let anchors: Vec<Anchor> = serde_json::from_value(serde_json::json!([
+            {"anchor_id":"seed","candidate_id":"seed","artist":"Seed Artist","artist_mbids":["seed-artist"]}
+        ])).unwrap();
+        let mut host = GuidanceHost::start(&configs);
+        host.prepare("combined", anchors, &policies);
+        assert!(
+            host.diagnostics
+                .iter()
+                .all(|entry| entry.state == "prepared"),
+            "{:?}",
+            host.diagnostics
+        );
+        let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
+            {"candidate_id":"candidate","artist":"Related Artist","artist_mbids":["related-artist"]}
+        ]))
+        .unwrap();
+        let batch = host.score(
+            "combined-score",
+            ScoreContext {
+                scope: GuidanceScope::Edge,
+                left_anchor_id: Some("seed".into()),
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            },
+            candidates.clone(),
+            &GuidanceWeights::from_policy(&policies),
+            &BTreeMap::from([("candidate".into(), 0)]),
+        );
+        assert_eq!(batch.observed, 2, "{:?}", batch.diagnostics);
+        let providers: BTreeSet<_> = batch.contributions_by_candidate[&0]
+            .iter()
+            .map(|item| item.provider_id.as_str())
+            .collect();
+        assert_eq!(
+            providers,
+            BTreeSet::from(["lastfm-guidance", "listenbrainz-guidance"])
+        );
+        let empty_candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
+            {"candidate_id":"unmatched"}
+        ]))
+        .unwrap();
+        let neutral = host.score(
+            "combined-neutral",
+            ScoreContext {
+                scope: GuidanceScope::Edge,
+                left_anchor_id: Some("seed".into()),
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            },
+            empty_candidates,
+            &GuidanceWeights::from_policy(&policies),
+            &BTreeMap::from([("unmatched".into(), 1)]),
+        );
+        assert_eq!(neutral.observed, 0, "{:?}", neutral.diagnostics);
+        let again = host.score(
+            "combined-again",
+            ScoreContext {
+                scope: GuidanceScope::Edge,
+                left_anchor_id: Some("seed".into()),
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            },
+            candidates,
+            &GuidanceWeights::from_policy(&policies),
+            &BTreeMap::from([("candidate".into(), 0)]),
+        );
+        assert_eq!(again.observed, 2, "{:?}", again.diagnostics);
+        drop(host);
+        worker.join().unwrap();
+        // The provider may briefly retain the SQLite file in its persistence
+        // worker after the scoring session has closed, especially on Windows.
+        for attempt in 0..100 {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(error) if attempt == 99 => panic!("temporary cleanup failed: {error}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+
+    #[test]
     fn provider_log_events_are_preserved_in_prepare_then_score_order() {
         let mut retained = Vec::new();
         retain_log_events(
