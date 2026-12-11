@@ -8,9 +8,9 @@
 
 use bliss_playlist_guidance_spi::policy::{target_share_multiplier, GuidancePolicyEntry};
 use bliss_playlist_guidance_spi::{
-    encode, Anchor, ArtifactDescriptor, Candidate, Diagnostics, GuidanceRequest, GuidanceResponse,
-    GuidanceScope, GuidanceSignal, Manifest, ResourceDescriptor, ScoreContext, PROTOCOL_NAME,
-    SPI_VERSION,
+    Anchor, ArtifactDescriptor, Candidate, Diagnostics, GuidanceRequest, GuidanceResponse,
+    GuidanceScope, GuidanceSignal, Manifest, ResourceDescriptor, ScoreContext, V3GuidanceRequest,
+    V3NegotiationReport, PROTOCOL_NAME, SPI_VERSION, V3_PROTOCOL_NAME, V3_SPI_VERSION,
 };
 #[cfg(test)]
 use bliss_playlist_guidance_spi::{Capability, ChannelDescriptor};
@@ -306,6 +306,8 @@ pub(crate) struct GuidanceBatch {
 
 struct Session {
     configured_id: String,
+    spi_version: u16,
+    v3: Option<V3Session>,
     options: Value,
     timeout: Duration,
     child: Child,
@@ -321,8 +323,19 @@ struct Session {
     disabled: bool,
 }
 
+struct V3Session {
+    prepare: V3GuidanceRequest,
+    reports: Vec<V3NegotiationReport>,
+}
+
 impl Session {
     fn start(config: &GuidanceAddonConfig) -> Result<Self, String> {
+        if !matches!(config.spi_version, SPI_VERSION | V3_SPI_VERSION) {
+            return Err(format!(
+                "unsupported guidance SPI version {}",
+                config.spi_version
+            ));
+        }
         let mut child = Command::new(&config.program)
             .args(&config.args)
             .stdin(Stdio::piped())
@@ -360,6 +373,8 @@ impl Session {
         });
         Ok(Self {
             configured_id: config.id.clone(),
+            spi_version: config.spi_version,
+            v3: None,
             options: config.options.clone(),
             preparation: ProviderPreparation {
                 artifacts: config.artifacts.clone(),
@@ -384,11 +399,19 @@ impl Session {
     }
 
     fn request(&mut self, request: &GuidanceRequest) -> Result<GuidanceResponse, String> {
+        let response = self.request_raw(request)?;
+        serde_json::from_str(&response).map_err(|error| {
+            self.disable();
+            format!("cannot decode guidance addon response: {error}")
+        })
+    }
+
+    fn request_raw(&mut self, request: &impl Serialize) -> Result<String, String> {
         if self.disabled {
             return Err("guidance addon session is disabled after an earlier failure".to_owned());
         }
-        let line =
-            encode(request).map_err(|error| format!("cannot encode guidance request: {error}"))?;
+        let line = serde_json::to_string(request)
+            .map_err(|error| format!("cannot encode guidance request: {error}"))?;
         if let Err(error) = writeln!(self.stdin, "{line}").and_then(|_| self.stdin.flush()) {
             self.disable();
             return Err(format!("cannot write guidance request: {error}"));
@@ -404,10 +427,7 @@ impl Session {
                 return Err(format!("guidance addon response timeout: {error}"));
             }
         };
-        serde_json::from_str(&response).map_err(|error| {
-            self.disable();
-            format!("cannot decode guidance addon response: {error}")
-        })
+        Ok(response)
     }
 
     fn disable(&mut self) {
@@ -417,9 +437,15 @@ impl Session {
 
     fn close(&mut self) {
         if !self.disabled {
-            let _ = self.request(&GuidanceRequest::Close {
-                spi_version: SPI_VERSION,
-            });
+            if self.spi_version == V3_SPI_VERSION {
+                let _ = self.request_raw(&V3GuidanceRequest::Close {
+                    spi_version: V3_SPI_VERSION,
+                });
+            } else {
+                let _ = self.request(&GuidanceRequest::Close {
+                    spi_version: SPI_VERSION,
+                });
+            }
         }
         self.disabled = true;
         if self.child.try_wait().ok().flatten().is_none() {
@@ -455,6 +481,101 @@ impl Session {
         Ok(manifest)
     }
 
+    fn prepare_v3(
+        &mut self,
+        job_id: &str,
+        anchors: Vec<Anchor>,
+        policy: &[GuidancePolicyEntry],
+    ) -> Result<(), String> {
+        use bliss_playlist_guidance_spi::{
+            V3Anchor, V3Candidate, V3ChannelSelection, V3ResourceConsistency, V3ResourceDescriptor,
+        };
+        let describe = V3GuidanceRequest::Describe {
+            spi_version: V3_SPI_VERSION,
+            protocol: V3_PROTOCOL_NAME.into(),
+            supported_scopes: vec!["global".into(), "edge".into()],
+            supported_host_policies: vec!["bounded_influence".into(), "target_share".into()],
+            preparation_capabilities: vec![],
+            aggregation_capabilities: vec!["bounded_signal_families_v1".into()],
+        };
+        let line = self.request_raw(&describe)?;
+        let manifest = bliss_playlist_guidance_spi::decode_v3_manifest(&line, &self.configured_id)
+            .map_err(|error| format!("invalid v3 provider manifest: {error}"))?;
+        let selections = policy
+            .iter()
+            .filter(|entry| entry.provider_id == self.configured_id)
+            .map(|entry| V3ChannelSelection {
+                channel: entry.channel.clone(),
+                policy: entry.policy_kind(),
+                weight: entry.bounded_weight(),
+                target_percent: entry.target_percent,
+            })
+            .collect();
+        let prepare = V3GuidanceRequest::Prepare {
+            spi_version: V3_SPI_VERSION,
+            job_id: job_id.into(),
+            options: self.options.clone(),
+            artifacts: self.preparation.artifacts.clone(),
+            resources: self
+                .preparation
+                .resources
+                .iter()
+                .map(|resource| V3ResourceDescriptor {
+                    kind: resource.kind.clone(),
+                    path: resource.path.clone(),
+                    access: resource.access.clone(),
+                    consistency: V3ResourceConsistency::Live,
+                })
+                .collect(),
+            anchors: anchors
+                .into_iter()
+                .map(|anchor| V3Anchor {
+                    anchor_id: anchor.anchor_id,
+                    track: V3Candidate {
+                        candidate: anchor.track,
+                        identities: vec![],
+                    },
+                })
+                .collect(),
+            selected_channels: selections,
+        };
+        let serialized = serde_json::to_string(&prepare).map_err(|error| error.to_string())?;
+        bliss_playlist_guidance_spi::decode_v3_request(&serialized)
+            .map_err(|error| format!("invalid v3 preparation: {error}"))?;
+        let reports = [GuidanceScope::Global, GuidanceScope::Edge]
+            .into_iter()
+            .map(|scope| {
+                bliss_playlist_guidance_spi::negotiate_v3_report(
+                    &self.configured_id,
+                    &describe,
+                    &manifest,
+                    &prepare,
+                    scope,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let references: Vec<_> = reports.iter().collect();
+        let prepare = bliss_playlist_guidance_spi::filter_v3_prepare(&prepare, &references)
+            .map_err(str::to_owned)?;
+        let line = self.request_raw(&prepare)?;
+        let response: GuidanceResponse = serde_json::from_str(&line)
+            .map_err(|error| format!("invalid v3 prepare response: {error}"))?;
+        match response {
+            GuidanceResponse::Prepared {
+                provider_id,
+                diagnostics,
+                ..
+            } if provider_id == self.configured_id => {
+                retain_log_events(&mut self.log_events_v1, &diagnostics);
+                self.v3 = Some(V3Session { prepare, reports });
+                self.prepared = true;
+                Ok(())
+            }
+            GuidanceResponse::Error { message, .. } => Err(message),
+            _ => Err("v3 provider did not return matching prepared response".into()),
+        }
+    }
+
     fn prepare(&mut self, job_id: &str, anchors: Vec<Anchor>) -> Result<(), String> {
         let mut preparation = self.preparation.clone();
         preparation.anchors = anchors;
@@ -486,6 +607,9 @@ impl Session {
         context: ScoreContext,
         candidates: Vec<Candidate>,
     ) -> Result<Vec<ProviderSignal>, String> {
+        if self.spi_version == V3_SPI_VERSION {
+            return self.score_v3(request_id, context, candidates);
+        }
         let candidate_ids = candidates
             .iter()
             .map(|candidate| candidate.candidate_id.clone())
@@ -525,6 +649,80 @@ impl Session {
                 "guidance addon returned unexpected response {other:?}"
             )),
         }
+    }
+
+    fn score_v3(
+        &mut self,
+        request_id: &str,
+        context: ScoreContext,
+        candidates: Vec<Candidate>,
+    ) -> Result<Vec<ProviderSignal>, String> {
+        use bliss_playlist_guidance_spi::{negotiation::ChannelStatus, V3Candidate};
+        let state = self.v3.as_ref().ok_or("v3 provider is not prepared")?;
+        let report = state
+            .reports
+            .iter()
+            .find(|report| report.scope == context.scope)
+            .ok_or("v3 score scope was not negotiated")?
+            .clone();
+        let prepare = state.prepare.clone();
+        let V3GuidanceRequest::Prepare {
+            selected_channels, ..
+        } = &prepare
+        else {
+            return Err("invalid v3 preparation".into());
+        };
+        if !selected_channels.iter().any(|entry| {
+            report
+                .channels
+                .get(&entry.channel)
+                .is_some_and(|status| status.status == ChannelStatus::Active)
+        }) {
+            return Ok(vec![]);
+        }
+        let score = V3GuidanceRequest::Score {
+            spi_version: V3_SPI_VERSION,
+            request_id: request_id.into(),
+            context,
+            candidates: candidates
+                .into_iter()
+                .map(|candidate| V3Candidate {
+                    candidate,
+                    identities: vec![],
+                })
+                .collect(),
+        };
+        let encoded = serde_json::to_string(&score).map_err(|error| error.to_string())?;
+        bliss_playlist_guidance_spi::decode_v3_request(&encoded)
+            .map_err(|error| format!("invalid v3 score request: {error}"))?;
+        let line = self.request_raw(&score)?;
+        let response = bliss_playlist_guidance_spi::decode_v3_scores(&line)
+            .map_err(|error| format!("invalid v3 score response: {error}"))?;
+        bliss_playlist_guidance_spi::validate_v3_score_exchange(
+            &prepare, &score, &response, &report,
+        )
+        .map_err(str::to_owned)?;
+        if response
+            .signals
+            .iter()
+            .any(|signal| !signal.explanations.is_empty())
+        {
+            return Err(
+                "v3 structured explanations are not yet supported by optimizer results".into(),
+            );
+        }
+        retain_log_events(&mut self.log_events_v1, &response.diagnostics);
+        self.score_batches += 1;
+        self.returned_signals += response.signals.len() as u64;
+        self.accepted_signals += response.signals.len() as u64;
+        Ok(response
+            .signals
+            .into_iter()
+            .map(|signal| ProviderSignal {
+                provider_id: self.configured_id.clone(),
+                signal: signal.signal,
+            })
+            .collect())
     }
 }
 
@@ -573,6 +771,26 @@ impl GuidanceHost {
     ) {
         for session in &mut self.sessions {
             if session.disabled {
+                continue;
+            }
+            if session.spi_version == V3_SPI_VERSION {
+                match session.prepare_v3(job_id, anchors.clone(), policy) {
+                    Ok(()) => self.diagnostics.push(AddonDiagnostic {
+                        configured_id: session.configured_id.clone(),
+                        provider_id: Some(session.configured_id.clone()),
+                        state: "prepared",
+                        message: None,
+                        prepared: true,
+                        score_batches: 0,
+                        returned_signals: 0,
+                        accepted_signals: 0,
+                        log_events_v1: session.log_events_v1.clone(),
+                    }),
+                    Err(message) => {
+                        session.disable();
+                        host_failure(&mut self.diagnostics, session, message);
+                    }
+                }
                 continue;
             }
             let manifest = match session.describe() {
@@ -927,6 +1145,72 @@ mod tests {
         saturating_time_signal, GuidancePolicyEntry, HostPolicyKind,
     };
     use serde_json::Value;
+
+    #[test]
+    #[ignore = "requires BLISS_V3_LIBRARY_SIGNALS pointing to the built v3 provider"]
+    fn optimizer_scores_real_v3_provider_and_skips_unsupported_edge_scope() {
+        use sha2::{Digest, Sha256};
+        let provider = std::env::var("BLISS_V3_LIBRARY_SIGNALS").unwrap();
+        let dir = std::env::temp_dir().join(format!("optimizer-v3-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let database = dir.join("persist.sqlite");
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch("CREATE TABLE tracks_persistent(urlmd5 TEXT PRIMARY KEY, playCount INTEGER, lastPlayed INTEGER, added INTEGER); INSERT INTO tracks_persistent VALUES ('track-a', 1, 800, 100), ('track-b', 9, 900, 200);").unwrap();
+        drop(db);
+        let artifact = dir.join("candidates.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"schema_identity":"eligible-candidate-identities-v1","candidates":[{"candidate_id":"a","lms_urlmd5":"track-a"},{"candidate_id":"b","lms_urlmd5":"track-b"}]})).unwrap();
+        std::fs::write(&artifact, &bytes).unwrap();
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"library-signals-guidance", "program":provider, "spi_version":3,
+            "options":{"as_of_unix_seconds":1000},
+            "artifacts":[{"kind":"eligible-candidate-identities-v1","path":artifact,"sha256":format!("{:x}", Sha256::digest(&bytes))}],
+            "resources":[{"kind":"lms-persist-sqlite-v1","path":database,"access":"read_only"}], "timeout_ms":5000
+        })).unwrap();
+        let policy = vec![GuidancePolicyEntry {
+            provider_id: "library-signals-guidance".into(),
+            channel: "playcount".into(),
+            weight: -0.8,
+            target_percent: None,
+        }];
+        let mut host = GuidanceHost::start(&[config]);
+        host.prepare("job", vec![], &policy);
+        assert_eq!(
+            host.diagnostics[0].state, "prepared",
+            "{:?}",
+            host.diagnostics
+        );
+        let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([{"candidate_id":"a","lms_urlmd5":"track-a"},{"candidate_id":"b","lms_urlmd5":"track-b"}])).unwrap();
+        let index = BTreeMap::from([("a".into(), 0), ("b".into(), 1)]);
+        let weights = GuidanceWeights::from_policy(&policy);
+        let context = ScoreContext {
+            scope: GuidanceScope::Global,
+            left_anchor_id: None,
+            right_anchor_id: None,
+            context_track_ids: vec![],
+        };
+        let batch = host.score(
+            "global",
+            context.clone(),
+            candidates.clone(),
+            &weights,
+            &index,
+        );
+        assert_eq!(batch.observed, 2, "{:?}", batch.diagnostics);
+        assert!(batch
+            .adjustment_by_candidate
+            .values()
+            .any(|value| *value != 0.0));
+        let edge = ScoreContext {
+            scope: GuidanceScope::Edge,
+            ..context.clone()
+        };
+        let skipped = host.score("edge", edge, candidates.clone(), &weights, &index);
+        assert_eq!(skipped.observed, 0);
+        let again = host.score("again", context, candidates, &weights, &index);
+        assert_eq!(again.observed, 2, "{:?}", again.diagnostics);
+        drop(host);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn provider_log_events_are_preserved_in_prepare_then_score_order() {

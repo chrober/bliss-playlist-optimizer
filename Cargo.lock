@@ -125,6 +125,7 @@ dependencies = [
  "ndarray",
  "rand",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

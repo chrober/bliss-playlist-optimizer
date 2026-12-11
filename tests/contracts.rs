@@ -234,6 +234,19 @@ fn optimizer_request_contract_rejects_legacy_play_count_artifact() {
 }
 
 #[test]
+fn optimizer_request_contract_accepts_v3_and_rejects_unknown_guidance_versions() {
+    let schema = read_json(&repository_path("schemas/optimizer-request-v1.schema.json"));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut request = read_json(&repository_path(
+        "fixtures/synthetic/adaptive-scoring-request.json",
+    ));
+    request["guidance_addons"] = serde_json::json!([{"id":"library-signals-guidance","program":"/trusted/provider","spi_version":3}]);
+    assert!(validator.is_valid(&request));
+    request["guidance_addons"][0]["spi_version"] = Value::from(4);
+    assert!(!validator.is_valid(&request));
+}
+
+#[test]
 fn optimizer_request_contract_accepts_bounded_guidance_channel_targets() {
     let schema = read_json(&repository_path("schemas/optimizer-request-v1.schema.json"));
     let validator = jsonschema::validator_for(&schema).unwrap();

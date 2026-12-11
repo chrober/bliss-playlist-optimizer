@@ -329,6 +329,7 @@
         "required": ["id", "program"],
         "properties": {
           "id": { "type": "string", "minLength": 1 },
+          "spi_version": { "type": "integer", "enum": [2, 3] },
           "program": { "type": "string", "minLength": 1 },
           "args": { "type": "array", "items": { "type": "string" } },
           "options": { "type": "object" },

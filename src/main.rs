@@ -104,6 +104,8 @@ struct Request {
 struct GuidanceAddonConfig {
     /// Stable provider identifier reported by the addon's manifest.
     id: String,
+    #[serde(default = "default_guidance_spi_version")]
+    spi_version: u16,
     /// Trusted executable path. Runtime integrations must not accept this
     /// value from an untrusted request file.
     program: String,
@@ -120,6 +122,10 @@ struct GuidanceAddonConfig {
     resources: Vec<bliss_playlist_guidance_spi::ResourceDescriptor>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+}
+
+fn default_guidance_spi_version() -> u16 {
+    2
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
