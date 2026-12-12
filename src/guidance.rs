@@ -793,6 +793,34 @@ impl Drop for Session {
 pub(crate) struct GuidanceHost {
     sessions: Vec<Session>,
     pub diagnostics: Vec<AddonDiagnostic>,
+    conflicting_targets: BTreeSet<(String, String)>,
+}
+
+fn conflicting_target_channels<'a>(
+    reports: impl IntoIterator<Item = &'a V3NegotiationReport>,
+) -> BTreeSet<(String, String)> {
+    use bliss_playlist_guidance_spi::negotiation::ChannelStatus;
+    use bliss_playlist_guidance_spi::policy::HostPolicyKind;
+    let active: BTreeSet<_> = reports
+        .into_iter()
+        .flat_map(|report| {
+            report
+                .selected_channels
+                .iter()
+                .filter_map(move |(channel, selection)| {
+                    let diagnostic = report.channels.get(channel)?;
+                    (diagnostic.status == ChannelStatus::Active
+                        && matches!(selection.policy, HostPolicyKind::TargetShare)
+                        && selection.target_percent.unwrap_or(0) > 0)
+                        .then(|| (report.provider_id.clone(), channel.clone()))
+                })
+        })
+        .collect();
+    if active.len() > 1 {
+        active
+    } else {
+        BTreeSet::new()
+    }
 }
 
 impl GuidanceHost {
@@ -800,6 +828,7 @@ impl GuidanceHost {
         let mut host = Self {
             sessions: Vec::new(),
             diagnostics: Vec::new(),
+            conflicting_targets: BTreeSet::new(),
         };
         for config in configs {
             match Session::start(config) {
@@ -893,6 +922,21 @@ impl GuidanceHost {
                 }
             }
         }
+        self.conflicting_targets = conflicting_target_channels(
+            self.sessions
+                .iter()
+                .filter_map(|session| session.v3.as_ref())
+                .flat_map(|state| state.reports.iter()),
+        );
+        for (provider, channel) in &self.conflicting_targets {
+            self.diagnostics.push(AddonDiagnostic {
+                configured_id: provider.clone(), provider_id: Some(provider.clone()),
+                state: "policy_conflict", message: Some(format!(
+                    "Target-share channel '{channel}' was not applied: only one active target-share policy is allowed")),
+                prepared: true, score_batches: 0, returned_signals: 0, accepted_signals: 0,
+                log_events_v1: Vec::new(),
+            });
+        }
     }
 
     pub(crate) fn accepted_signal_count(&self) -> usize {
@@ -918,6 +962,15 @@ impl GuidanceHost {
             }
             match session.score(request_id, context.clone(), candidates.clone()) {
                 Ok(mut values) => {
+                    let before = values.len();
+                    values.retain(|entry| {
+                        !self
+                            .conflicting_targets
+                            .contains(&(entry.provider_id.clone(), entry.signal.channel.clone()))
+                    });
+                    session.accepted_signals = session
+                        .accepted_signals
+                        .saturating_sub((before - values.len()) as u64);
                     refresh_prepared_diagnostic(
                         &mut self.diagnostics,
                         &session.configured_id,
@@ -1199,6 +1252,118 @@ fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflicting_active_target_shares_are_suppressed_without_dropping_other_channels() {
+        use super::*;
+        use bliss_playlist_guidance_spi::negotiation::{ChannelDiagnostic, ChannelStatus};
+        use bliss_playlist_guidance_spi::policy::HostPolicyKind;
+        use bliss_playlist_guidance_spi::V3ChannelSelection;
+        let report = |provider: &str, scope, status, target| V3NegotiationReport {
+            provider_id: provider.into(),
+            scope,
+            channels: BTreeMap::from([(
+                "artist".into(),
+                ChannelDiagnostic {
+                    status,
+                    reason: None,
+                    details: vec![],
+                },
+            )]),
+            selected_channels: BTreeMap::from([(
+                "artist".into(),
+                V3ChannelSelection {
+                    channel: "artist".into(),
+                    policy: HostPolicyKind::TargetShare,
+                    weight: 1.0,
+                    target_percent: Some(target),
+                },
+            )]),
+        };
+        let one = report("one", GuidanceScope::Global, ChannelStatus::Active, 75);
+        let same = report("one", GuidanceScope::Edge, ChannelStatus::Active, 75);
+        let inactive = report(
+            "other",
+            GuidanceScope::Global,
+            ChannelStatus::Unsupported,
+            75,
+        );
+        assert!(conflicting_target_channels([&one, &same, &inactive]).is_empty());
+        let other = report("other", GuidanceScope::Global, ChannelStatus::Active, 70);
+        let conflicts = conflicting_target_channels([&one, &same, &other]);
+        assert_eq!(
+            conflicts,
+            BTreeSet::from([
+                ("one".into(), "artist".into()),
+                ("other".into(), "artist".into())
+            ])
+        );
+        assert!(!conflicts.contains(&("one".into(), "track".into())));
+    }
+
+    #[test]
+    fn real_v3_sessions_keep_bounded_channels_when_target_shares_conflict() {
+        use super::*;
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-target-provider.py");
+        let configs: Vec<GuidanceAddonConfig> = ["one", "other"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(
+                    serde_json::json!({"id":id, "program":"python", "args":[provider,id],
+                "spi_version":3, "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000}),
+                )
+                .unwrap()
+            })
+            .collect();
+        let policies: Vec<_> = ["one", "other"]
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    GuidancePolicyEntry {
+                        provider_id: id.into(),
+                        channel: "artist".into(),
+                        weight: 1.0,
+                        target_percent: Some(75),
+                    },
+                    GuidancePolicyEntry {
+                        provider_id: id.into(),
+                        channel: "track".into(),
+                        weight: 0.5,
+                        target_percent: None,
+                    },
+                ]
+            })
+            .collect();
+        let mut host = GuidanceHost::start(&configs);
+        host.prepare("job", vec![], &policies);
+        assert_eq!(
+            host.diagnostics
+                .iter()
+                .filter(|d| d.state == "policy_conflict")
+                .count(),
+            2,
+            "{:?}",
+            host.diagnostics
+        );
+        let candidates: Vec<Candidate> =
+            serde_json::from_value(serde_json::json!([{"candidate_id":"a"}])).unwrap();
+        let batch = host.score(
+            "r",
+            ScoreContext {
+                scope: GuidanceScope::Global,
+                left_anchor_id: None,
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            },
+            candidates,
+            &GuidanceWeights::from_policy(&policies),
+            &BTreeMap::from([("a".into(), 0)]),
+        );
+        let contributions = &batch.contributions_by_candidate[&0];
+        assert_eq!(contributions.len(), 2, "{:?}", batch.diagnostics);
+        assert!(contributions.iter().all(|item| item.channel == "track"));
+        assert_eq!(batch.observed, 2);
+    }
     use super::*;
     use bliss_playlist_guidance_spi::policy::{
         saturating_time_signal, GuidancePolicyEntry, HostPolicyKind,
@@ -1496,9 +1661,16 @@ mod tests {
         );
         let explanation_keys: BTreeSet<_> = batch.contributions_by_candidate[&0]
             .iter()
-            .flat_map(|item| item.explanations.iter().map(|explanation| explanation.message_key.as_str()))
+            .flat_map(|item| {
+                item.explanations
+                    .iter()
+                    .map(|explanation| explanation.message_key.as_str())
+            })
             .collect();
-        assert_eq!(explanation_keys, BTreeSet::from(["lastfm.similar_track", "listenbrainz.similar_artist"]));
+        assert_eq!(
+            explanation_keys,
+            BTreeSet::from(["lastfm.similar_track", "listenbrainz.similar_artist"])
+        );
         let empty_candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
             {"candidate_id":"unmatched"}
         ]))
