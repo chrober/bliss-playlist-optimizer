@@ -30,6 +30,18 @@ fn guidance_contribution_schema_accepts_bounded_structured_explanations() {
     assert!(!validator.is_valid(&contribution));
 }
 
+#[test]
+fn optimizer_guidance_schema_preserves_v3_resource_consistency() {
+    let root = read_json(&repository_path("schemas/optimizer-request-v1.schema.json"));
+    let validator = jsonschema::validator_for(&root["properties"]["guidance_addons"]).unwrap();
+    let mut addons = serde_json::json!([{"id":"example", "spi_version":3, "program":"provider", "resources_v3":[
+        {"kind":"features","path":"/trusted/features", "access":"read_only", "consistency":{"kind":"snapshot","generation":"sha256:abc"}}
+    ]}]);
+    assert!(validator.is_valid(&addons));
+    addons[0]["resources_v3"][0]["consistency"] = serde_json::json!({"kind":"snapshot"});
+    assert!(!validator.is_valid(&addons));
+}
+
 fn assert_no_empty_object_keys(value: &Value, path: &str) {
     match value {
         Value::Object(object) => {
