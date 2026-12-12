@@ -51,6 +51,7 @@ pub(crate) struct AddonDiagnostic {
 pub(crate) struct ProviderPreparation {
     pub artifacts: Vec<ArtifactDescriptor>,
     pub resources: Vec<ResourceDescriptor>,
+    pub resources_v3: Option<Vec<bliss_playlist_guidance_spi::V3ResourceDescriptor>>,
     pub anchors: Vec<Anchor>,
 }
 
@@ -334,6 +335,14 @@ struct V3Session {
 
 impl Session {
     fn start(config: &GuidanceAddonConfig) -> Result<Self, String> {
+        if config.resources_v3.is_some()
+            && (config.spi_version != V3_SPI_VERSION || !config.resources.is_empty())
+        {
+            return Err(
+                "v3 resources require a v3 session and cannot be mixed with legacy resources"
+                    .into(),
+            );
+        }
         if !matches!(config.spi_version, SPI_VERSION | V3_SPI_VERSION) {
             return Err(format!(
                 "unsupported guidance SPI version {}",
@@ -383,6 +392,7 @@ impl Session {
             preparation: ProviderPreparation {
                 artifacts: config.artifacts.clone(),
                 resources: config.resources.clone(),
+                resources_v3: config.resources_v3.clone(),
                 anchors: Vec::new(),
             },
             timeout: config
@@ -520,17 +530,18 @@ impl Session {
             job_id: job_id.into(),
             options: self.options.clone(),
             artifacts: self.preparation.artifacts.clone(),
-            resources: self
-                .preparation
-                .resources
-                .iter()
-                .map(|resource| V3ResourceDescriptor {
-                    kind: resource.kind.clone(),
-                    path: resource.path.clone(),
-                    access: resource.access.clone(),
-                    consistency: V3ResourceConsistency::Live,
-                })
-                .collect(),
+            resources: self.preparation.resources_v3.clone().unwrap_or_else(|| {
+                self.preparation
+                    .resources
+                    .iter()
+                    .map(|resource| V3ResourceDescriptor {
+                        kind: resource.kind.clone(),
+                        path: resource.path.clone(),
+                        access: resource.access.clone(),
+                        consistency: V3ResourceConsistency::Live,
+                    })
+                    .collect()
+            }),
             anchors: anchors
                 .into_iter()
                 .map(|anchor| V3Anchor {
@@ -1252,6 +1263,49 @@ fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn optimizer_rejects_v3_resources_in_legacy_or_mixed_configs() {
+        use super::*;
+        let resource = serde_json::json!({"kind":"features","path":"/trusted/features","access":"read_only",
+            "consistency":{"kind":"snapshot","generation":"sha256:abc"}});
+        let mut value = serde_json::json!({"id":"one","program":"unused","spi_version":2,"resources_v3":[resource]});
+        let config: GuidanceAddonConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(Session::start(&config).is_err());
+        value["spi_version"] = serde_json::json!(3);
+        value["resources"] =
+            serde_json::json!([{"kind":"history","path":"/trusted/history","access":"read_only"}]);
+        let config: GuidanceAddonConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(Session::start(&config).is_err());
+        value["resources"] = serde_json::json!([resource]);
+        assert!(serde_json::from_value::<GuidanceAddonConfig>(value).is_err());
+    }
+    #[test]
+    fn real_v3_session_receives_exact_snapshot_resource() {
+        use super::*;
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-target-provider.py");
+        let resource = serde_json::json!({"kind":"features", "path":"/trusted/features.sqlite", "access":"read_only",
+            "consistency":{"kind":"snapshot","generation":"sha256:012345"}});
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"one", "program":"python", "args":[provider,"one"], "spi_version":3,
+            "options":{"expected_resource":resource}, "artifacts":[], "resources":[],
+            "resources_v3":[resource], "timeout_ms":5000
+        }))
+        .unwrap();
+        let policy = [GuidancePolicyEntry {
+            provider_id: "one".into(),
+            channel: "track".into(),
+            weight: 0.5,
+            target_percent: None,
+        }];
+        let mut host = GuidanceHost::start(&[config]);
+        host.prepare("job", vec![], &policy);
+        assert_eq!(
+            host.diagnostics[0].state, "prepared",
+            "{:?}",
+            host.diagnostics
+        );
+    }
     #[test]
     fn conflicting_active_target_shares_are_suppressed_without_dropping_other_channels() {
         use super::*;

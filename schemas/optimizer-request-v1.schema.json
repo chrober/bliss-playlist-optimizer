@@ -359,6 +359,25 @@
               "additionalProperties": false
             }
           },
+          "resources_v3": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "path", "access", "consistency"],
+              "properties": {
+                "kind": { "type": "string", "minLength": 1 },
+                "path": { "type": "string", "minLength": 1 },
+                "access": { "const": "read_only" },
+                "consistency": {
+                  "oneOf": [
+                    { "type": "object", "required": ["kind", "generation"], "properties": { "kind": { "enum": ["snapshot", "generation_guard"] }, "generation": { "type": "string", "minLength": 1 } }, "additionalProperties": false },
+                    { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "live" } }, "additionalProperties": false }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
           "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000 }
         },
         "additionalProperties": false

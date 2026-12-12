@@ -14,7 +14,12 @@ for line in sys.stdin:
                 {'channel':'track', 'scopes':['global'], 'supported_host_policies':['bounded_influence']}]}
     elif kind == 'prepare':
         channels = [item['channel'] for item in request['selected_channels']]
-        response = {'type':'prepared', 'provider_id':provider_id, 'snapshot_id':'fixture', 'diagnostics':{}}
+        expected = request['options'].get('expected_resource')
+        if expected is not None and request['resources'] != [expected]:
+            response = {'type':'error', 'provider_id':provider_id, 'code':'BAD_RESOURCE',
+                'message':'resource consistency was not preserved', 'retryable':False}
+        else:
+            response = {'type':'prepared', 'provider_id':provider_id, 'snapshot_id':'fixture', 'diagnostics':{}}
     elif kind == 'score':
         response = {'type':'scores', 'provider_id':provider_id, 'request_id':request['request_id'],
             'diagnostics':{}, 'signals':[{'candidate_id':candidate['candidate_id'], 'channel':channel,
