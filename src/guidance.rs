@@ -1494,6 +1494,11 @@ mod tests {
             providers,
             BTreeSet::from(["lastfm-guidance", "listenbrainz-guidance"])
         );
+        let explanation_keys: BTreeSet<_> = batch.contributions_by_candidate[&0]
+            .iter()
+            .flat_map(|item| item.explanations.iter().map(|explanation| explanation.message_key.as_str()))
+            .collect();
+        assert_eq!(explanation_keys, BTreeSet::from(["lastfm.similar_track", "listenbrainz.similar_artist"]));
         let empty_candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
             {"candidate_id":"unmatched"}
         ]))
