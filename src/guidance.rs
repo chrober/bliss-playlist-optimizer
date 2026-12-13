@@ -333,6 +333,12 @@ struct V3Session {
     reports: Vec<V3NegotiationReport>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReaderExit {
+    Reaped,
+    Unconfirmed,
+}
+
 impl Session {
     fn start(config: &GuidanceAddonConfig) -> Result<Self, String> {
         if config.resources_v3.is_some()
@@ -449,7 +455,7 @@ impl Session {
         let _ = self.child.kill();
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> ReaderExit {
         if !self.disabled {
             if self.spi_version == V3_SPI_VERSION {
                 let _ = self.request_raw(&V3GuidanceRequest::Close {
@@ -468,7 +474,7 @@ impl Session {
             match self.child.try_wait() {
                 Ok(Some(_)) => {
                     self.disabled = true;
-                    return;
+                    return ReaderExit::Reaped;
                 }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -478,19 +484,30 @@ impl Session {
         }
         self.disabled = true;
         match self.child.try_wait() {
-            Ok(Some(_)) => (),
+            Ok(Some(_)) => ReaderExit::Reaped,
             Ok(None) => {
                 if self.child.kill().is_ok() {
-                    let _ = self.child.wait();
+                    match self.child.wait() {
+                        Ok(_) => ReaderExit::Reaped,
+                        Err(_) => ReaderExit::Unconfirmed,
+                    }
                 } else {
                     // A concurrent exit can make kill fail. Never block on an
                     // unconfirmed process: its resources must remain leased.
-                    let _ = self.child.try_wait();
+                    match self.child.try_wait() {
+                        Ok(Some(_)) => ReaderExit::Reaped,
+                        _ => ReaderExit::Unconfirmed,
+                    }
                 }
             }
             Err(_) => {
                 if self.child.kill().is_ok() {
-                    let _ = self.child.wait();
+                    match self.child.wait() {
+                        Ok(_) => ReaderExit::Reaped,
+                        Err(_) => ReaderExit::Unconfirmed,
+                    }
+                } else {
+                    ReaderExit::Unconfirmed
                 }
             }
         }
@@ -824,7 +841,7 @@ fn v3_score_batches(
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.close();
+        let _ = self.close();
     }
 }
 
@@ -1307,7 +1324,7 @@ mod tests {
             "args":["-c", "import sys,time,pathlib; sys.stdin.readline(); print('{}',flush=True); time.sleep(.15); pathlib.Path(sys.argv[1]).write_text('closed')", marker]
         })).unwrap();
         let mut session = Session::start(&config).unwrap();
-        session.close();
+        assert_eq!(session.close(), ReaderExit::Reaped);
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "closed");
         std::fs::remove_file(marker).unwrap();
     }
@@ -1321,7 +1338,7 @@ mod tests {
         })).unwrap();
         let mut session = Session::start(&config).unwrap();
         let started = Instant::now();
-        session.close();
+        assert_eq!(session.close(), ReaderExit::Reaped);
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(session.child.try_wait().unwrap().is_some());
     }
