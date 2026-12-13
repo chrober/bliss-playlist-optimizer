@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::GuidanceAddonConfig;
 
@@ -461,11 +461,39 @@ impl Session {
                 });
             }
         }
-        self.disabled = true;
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
+        // A close response is not proof that the reader has exited. Allow a
+        // bounded grace period before terminating it, then reap it.
+        let deadline = Instant::now() + self.timeout;
+        while !self.disabled {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.disabled = true;
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
         }
-        let _ = self.child.wait();
+        self.disabled = true;
+        match self.child.try_wait() {
+            Ok(Some(_)) => (),
+            Ok(None) => {
+                if self.child.kill().is_ok() {
+                    let _ = self.child.wait();
+                } else {
+                    // A concurrent exit can make kill fail. Never block on an
+                    // unconfirmed process: its resources must remain leased.
+                    let _ = self.child.try_wait();
+                }
+            }
+            Err(_) => {
+                if self.child.kill().is_ok() {
+                    let _ = self.child.wait();
+                }
+            }
+        }
     }
 
     fn describe(&mut self) -> Result<Manifest, String> {
@@ -1263,6 +1291,40 @@ fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_allows_provider_to_finish_after_its_close_response() {
+        use super::*;
+        let marker = std::env::temp_dir().join(
+            format!(
+                "optimizer-provider-close-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )
+            .replace(['(', ')'], ""),
+        );
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"one", "program":"python", "spi_version":3, "timeout_ms":2000,
+            "args":["-c", "import sys,time,pathlib; sys.stdin.readline(); print('{}',flush=True); time.sleep(.15); pathlib.Path(sys.argv[1]).write_text('closed')", marker]
+        })).unwrap();
+        let mut session = Session::start(&config).unwrap();
+        session.close();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "closed");
+        std::fs::remove_file(marker).unwrap();
+    }
+
+    #[test]
+    fn close_terminates_and_reaps_provider_that_does_not_exit() {
+        use super::*;
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"one", "program":"python", "spi_version":3, "timeout_ms":500,
+            "args":["-c", "import sys,time; sys.stdin.readline(); print('{}',flush=True); time.sleep(30)"]
+        })).unwrap();
+        let mut session = Session::start(&config).unwrap();
+        let started = Instant::now();
+        session.close();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(session.child.try_wait().unwrap().is_some());
+    }
     #[test]
     fn optimizer_rejects_v3_resources_in_legacy_or_mixed_configs() {
         use super::*;

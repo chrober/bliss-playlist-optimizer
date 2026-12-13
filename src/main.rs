@@ -126,16 +126,25 @@ struct GuidanceAddonConfig {
     timeout_ms: Option<u64>,
 }
 
-fn deserialize_legacy_guidance_resources<'de, D>(deserializer: D) -> Result<Vec<bliss_playlist_guidance_spi::ResourceDescriptor>, D::Error>
-where D: serde::Deserializer<'de> {
+fn deserialize_legacy_guidance_resources<'de, D>(
+    deserializer: D,
+) -> Result<Vec<bliss_playlist_guidance_spi::ResourceDescriptor>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
     use serde::de::Error;
     let values = Vec::<Value>::deserialize(deserializer)?;
-    values.into_iter().map(|value| {
-        if value.get("consistency").is_some() {
-            return Err(D::Error::custom("v3 resource consistency requires resources_v3"));
-        }
-        serde_json::from_value(value).map_err(D::Error::custom)
-    }).collect()
+    values
+        .into_iter()
+        .map(|value| {
+            if value.get("consistency").is_some() {
+                return Err(D::Error::custom(
+                    "v3 resource consistency requires resources_v3",
+                ));
+            }
+            serde_json::from_value(value).map_err(D::Error::custom)
+        })
+        .collect()
 }
 
 fn default_guidance_spi_version() -> u16 {
