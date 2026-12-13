@@ -995,6 +995,8 @@ struct RouteArtifact {
     semantic_evidence_sha256: String,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     guidance_addon_diagnostics: Vec<guidance::AddonDiagnostic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guidance_reader_lifecycle: Vec<guidance::ReaderLifecycle>,
     #[serde(skip_serializing_if = "is_zero")]
     guidance_signal_count: usize,
     algorithm_requested: String,
@@ -4422,8 +4424,10 @@ fn optimize_route_request_with_options(
         local_candidate_rows: _,
         candidate_identities: _,
         database_cache,
-        guidance_host: _,
+        mut guidance_host,
     } = validated;
+    let guidance_reader_lifecycle = guidance_host.finish_readers();
+    drop(guidance_host);
     if !matches!(request.scoring.algorithm.as_str(), "adaptive" | "static") {
         return Err(CommandFailure::new(
             "SCORING_ALGORITHM_UNSUPPORTED",
@@ -4642,6 +4646,7 @@ fn optimize_route_request_with_options(
         learned_matrix_sha256: scoring_matrix_sha256,
         semantic_evidence_sha256: validation.semantic_evidence_sha256,
         guidance_addon_diagnostics: validation.guidance_addon_diagnostics.clone(),
+        guidance_reader_lifecycle,
         guidance_signal_count: validation.guidance_signal_count,
         algorithm_requested: request.scoring.algorithm,
         learned_percent,
@@ -11322,6 +11327,44 @@ mod tests {
                 fixed.tracks_per_gap
             );
         }
+    }
+
+    #[test]
+    fn route_result_reports_reaped_v3_snapshot_reader() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = root.join("fixtures/synthetic/adaptive-scoring-request.json");
+        let mut request: Value = serde_json::from_slice(&fs::read(source).unwrap()).unwrap();
+        let provider = root.join("fixtures/synthetic/guidance-v3-target-provider.py");
+        let resource = serde_json::json!({"kind":"features","path":"/trusted/features.sqlite","access":"read_only",
+            "consistency":{"kind":"snapshot","generation":"sha256:012345"}});
+        request["guidance_addons"] = serde_json::json!([{"id":"one","program":"python",
+            "args":[provider,"one"],"spi_version":3,"timeout_ms":5000,
+            "options":{"expected_resource":resource},"resources_v3":[resource]}]);
+        request["guidance_policy"] =
+            serde_json::json!([{"provider_id":"one","channel":"track","weight":0.5}]);
+        let path = std::env::temp_dir().join(format!(
+            "optimizer-route-reader-{}.json",
+            std::process::id()
+        ));
+        fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let result = optimize_route_request(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            result["guidance_reader_lifecycle"],
+            serde_json::json!([{"provider_id":"one","state":"reaped"}])
+        );
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/route-artifact-v1.schema.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors = validator
+            .iter_errors(&result)
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            errors.is_empty(),
+            "actual v3 route result must satisfy its published schema: {errors:?}"
+        );
     }
 
     #[test]

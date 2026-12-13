@@ -75,7 +75,7 @@ can return them to the owning provider plugin. The optimizer does not render
 or rewrite provider log text.
 
 The v3 development branch also transports full resource consistency descriptors.
-For successful bridge results, `guidance_reader_lifecycle` reports `reaped` or
+For successful route and bridge results, `guidance_reader_lifecycle` reports `reaped` or
 `unconfirmed` after each uniquely identified v3 reader is closed. This is
 reader-exit evidence, not proof of successful scoring. Consumers must bind it
 to the exact job and request and retain any resource lease when the result or
