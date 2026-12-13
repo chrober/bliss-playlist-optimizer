@@ -31,6 +31,20 @@ fn guidance_contribution_schema_accepts_bounded_structured_explanations() {
 }
 
 #[test]
+fn bridge_reader_lifecycle_schema_rejects_unproven_states() {
+    let root = read_json(&repository_path(
+        "schemas/bridge-analysis-artifact-v1.schema.json",
+    ));
+    let validator =
+        jsonschema::validator_for(&root["properties"]["guidance_reader_lifecycle"]).unwrap();
+    assert!(validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"reaped"}])));
+    assert!(validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"unconfirmed"}])));
+    assert!(!validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"timed_out"}])));
+    assert!(!validator
+        .is_valid(&serde_json::json!([{"provider_id":"one","state":"reaped","extra":true}])));
+}
+
+#[test]
 fn optimizer_guidance_schema_preserves_v3_resource_consistency() {
     let root = read_json(&repository_path("schemas/optimizer-request-v1.schema.json"));
     let validator = jsonschema::validator_for(&root["properties"]["guidance_addons"]).unwrap();

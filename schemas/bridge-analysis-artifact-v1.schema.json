@@ -93,6 +93,38 @@
       "type": "array",
       "items": { "$ref": "#/$defs/provider_state" }
     },
+    "guidance_signal_count": { "type": "integer", "minimum": 0 },
+    "guidance_addon_diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["configured_id", "provider_id", "state", "message", "prepared", "score_batches", "returned_signals", "accepted_signals"],
+        "properties": {
+          "configured_id": { "type": "string", "minLength": 1 },
+          "provider_id": { "type": ["string", "null"] },
+          "state": { "type": "string", "minLength": 1 },
+          "message": { "type": ["string", "null"] },
+          "prepared": { "type": "boolean" },
+          "score_batches": { "type": "integer", "minimum": 0 },
+          "returned_signals": { "type": "integer", "minimum": 0 },
+          "accepted_signals": { "type": "integer", "minimum": 0 },
+          "log_events_v1": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "guidance_reader_lifecycle": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider_id", "state"],
+        "properties": {
+          "provider_id": { "type": "string", "minLength": 1 },
+          "state": { "enum": ["reaped", "unconfirmed"] }
+        }
+      }
+    },
     "performance": { "$ref": "#/$defs/performance" },
     "gaps": {
       "type": "array",

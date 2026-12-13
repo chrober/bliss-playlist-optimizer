@@ -1079,6 +1079,8 @@ struct BridgeAnalysisArtifact {
     provider_states: Vec<semantic::ProviderState>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     guidance_addon_diagnostics: Vec<guidance::AddonDiagnostic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guidance_reader_lifecycle: Vec<guidance::ReaderLifecycle>,
     #[serde(skip_serializing_if = "is_zero")]
     guidance_signal_count: usize,
     gaps: Vec<BridgeGapArtifact>,
@@ -7651,6 +7653,7 @@ fn analyze_bridge_validated(
         },
         provider_states: semantic_bundle.providers,
         guidance_addon_diagnostics: guidance_host.diagnostics.clone(),
+        guidance_reader_lifecycle: Vec::new(),
         guidance_signal_count: guidance_host
             .accepted_signal_count()
             .max(guidance_signal_count),
@@ -7993,6 +7996,7 @@ fn analyze_bridge_request_with_options(
         &mut timings,
         &mut progress,
     )?;
+    artifact.guidance_reader_lifecycle = guidance_host.finish_readers();
     artifact.performance = timings.finish(options.timings, overall_started, database_cache);
     progress.update("completed", "Optimization finished", None, None);
     Ok(artifact)
@@ -11318,6 +11322,59 @@ mod tests {
                 fixed.tracks_per_gap
             );
         }
+    }
+
+    #[test]
+    fn bridge_result_reports_reaped_v3_snapshot_reader() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = root.join("fixtures/synthetic/fixed-gap-count-request.json");
+        let mut request: Value = serde_json::from_slice(&fs::read(source).unwrap()).unwrap();
+        let provider = root.join("fixtures/synthetic/guidance-v3-target-provider.py");
+        let resource = serde_json::json!({"kind":"features","path":"/trusted/features.sqlite","access":"read_only",
+            "consistency":{"kind":"snapshot","generation":"sha256:012345"}});
+        request["guidance_addons"] = serde_json::json!([{"id":"one","program":"python",
+            "args":[provider,"one"],"spi_version":3,"timeout_ms":5000,
+            "options":{"expected_resource":resource},"resources_v3":[resource]}]);
+        request["guidance_policy"] =
+            serde_json::json!([{"provider_id":"one","channel":"track","weight":0.5}]);
+        let path = std::env::temp_dir().join(format!(
+            "optimizer-reader-result-{}.json",
+            std::process::id()
+        ));
+        fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let result = analyze_bridge_request(&path).unwrap();
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            result["guidance_reader_lifecycle"],
+            serde_json::json!([{"provider_id":"one","state":"reaped"}])
+        );
+        let schema: Value = serde_json::from_str(include_str!(
+            "../schemas/bridge-analysis-artifact-v1.schema.json"
+        ))
+        .unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let errors = validator
+            .iter_errors(&result)
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            errors.is_empty(),
+            "actual v3 bridge result must satisfy its published schema: {errors:?}"
+        );
+        // A provider that failed to start, or an ambiguous duplicated ID,
+        // must never yield a proof that a host could attach to another lease.
+        let valid_addon = request["guidance_addons"][0].clone();
+        request["guidance_addons"][0]["program"] =
+            serde_json::json!("provider-that-does-not-exist");
+        fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let result = serde_json::to_value(analyze_bridge_request(&path).unwrap()).unwrap();
+        assert!(result.get("guidance_reader_lifecycle").is_none());
+        request["guidance_addons"] =
+            serde_json::json!([valid_addon, request["guidance_addons"][0]]);
+        fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let result = serde_json::to_value(analyze_bridge_request(&path).unwrap()).unwrap();
+        assert!(result.get("guidance_reader_lifecycle").is_none());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -333,10 +333,17 @@ struct V3Session {
     reports: Vec<V3NegotiationReport>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ReaderExit {
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReaderExit {
     Reaped,
     Unconfirmed,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ReaderLifecycle {
+    provider_id: String,
+    state: ReaderExit,
 }
 
 impl Session {
@@ -850,6 +857,7 @@ pub(crate) struct GuidanceHost {
     sessions: Vec<Session>,
     pub diagnostics: Vec<AddonDiagnostic>,
     conflicting_targets: BTreeSet<(String, String)>,
+    unique_reader_ids: BTreeSet<String>,
 }
 
 fn conflicting_target_channels<'a>(
@@ -880,11 +888,37 @@ fn conflicting_target_channels<'a>(
 }
 
 impl GuidanceHost {
+    /// Proof for successful result artifacts only. Missing output is never proof
+    /// that a reader exited, for example if the optimizer itself is killed.
+    pub(crate) fn finish_readers(&mut self) -> Vec<ReaderLifecycle> {
+        let unique_reader_ids = &self.unique_reader_ids;
+        self.sessions
+            .iter_mut()
+            .filter(|session| {
+                session.spi_version == V3_SPI_VERSION
+                    && unique_reader_ids.contains(&session.configured_id)
+            })
+            .map(|session| ReaderLifecycle {
+                provider_id: session.configured_id.clone(),
+                state: session.close(),
+            })
+            .collect()
+    }
+
     pub(crate) fn start(configs: &[GuidanceAddonConfig]) -> Self {
+        let mut counts = BTreeMap::<&str, usize>::new();
+        for config in configs {
+            *counts.entry(&config.id).or_default() += 1;
+        }
         let mut host = Self {
             sessions: Vec::new(),
             diagnostics: Vec::new(),
             conflicting_targets: BTreeSet::new(),
+            unique_reader_ids: counts
+                .into_iter()
+                .filter(|(_, count)| *count == 1)
+                .map(|(id, _)| id.to_owned())
+                .collect(),
         };
         for config in configs {
             match Session::start(config) {
