@@ -1940,6 +1940,91 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires BLISS_V3_LASTFM and a dummy BLISS_GUIDANCE_LASTFM_API_KEY"]
+    fn optimizer_scores_real_lastfm_direct_artist_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let provider = std::env::var("BLISS_V3_LASTFM").unwrap();
+        assert_eq!(
+            std::env::var("BLISS_GUIDANCE_LASTFM_API_KEY").unwrap(),
+            "test-key"
+        );
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                match server.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 8192];
+                        let length = stream.read(&mut request).unwrap();
+                        assert!(String::from_utf8_lossy(&request[..length])
+                            .contains("artist.getSimilar"));
+                        let body = r#"{"similarartists":{"artist":[{"name":"Related Artist","mbid":"related-artist","match":"0.8"}]}}"#;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("mock Last.fm server: {error}"),
+                }
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("optimizer-v3-direct-lastfm-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"lastfm-guidance", "program":provider, "spi_version":3, "timeout_ms":10000,
+            "options":{"acquisition_mode":"direct","api_endpoint":endpoint,
+                "store_path":dir.join("lastfm.sqlite"),"request_deadline_ms":5000,"max_concurrent_requests":1},
+            "artifacts":[],"resources":[]
+        })).unwrap();
+        let policies = vec![GuidancePolicyEntry {
+            provider_id: "lastfm-guidance".into(),
+            channel: "lastfm_artist".into(),
+            weight: 0.5,
+            target_percent: None,
+        }];
+        let anchors: Vec<Anchor> = serde_json::from_value(serde_json::json!([
+            {"anchor_id":"seed","candidate_id":"seed","artist":"Seed Artist","artist_mbids":["seed-artist"]}
+        ])).unwrap();
+        let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
+            {"candidate_id":"candidate","artist":"Related Artist","artist_mbids":["related-artist"]}
+        ]))
+        .unwrap();
+        let mut host = GuidanceHost::start(&[config]);
+        host.prepare("direct", anchors, &policies);
+        let batch = host.score(
+            "direct-score",
+            ScoreContext {
+                scope: GuidanceScope::Edge,
+                left_anchor_id: Some("seed".into()),
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            },
+            candidates,
+            &GuidanceWeights::from_policy(&policies),
+            &BTreeMap::from([("candidate".into(), 0)]),
+        );
+        assert_eq!(batch.observed, 1, "{:?}", batch.diagnostics);
+        assert!(batch.adjustment_by_candidate[&0] > 0.0);
+        drop(host);
+        worker.join().unwrap();
+        for attempt in 0..100 {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(error) if attempt == 99 => panic!("temporary cleanup failed: {error}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires BLISS_V3_LASTFM, BLISS_V3_LISTENBRAINZ and BLISS_V3_LIBRARY_SIGNALS"]
     fn optimizer_scores_all_three_real_v3_providers_together() {
         exercise_real_v3_providers(true);
