@@ -1936,6 +1936,16 @@ mod tests {
     #[test]
     #[ignore = "requires BLISS_V3_LASTFM and BLISS_V3_LISTENBRAINZ native binaries"]
     fn optimizer_scores_two_real_v3_similarity_providers_together() {
+        exercise_real_v3_providers(false);
+    }
+
+    #[test]
+    #[ignore = "requires BLISS_V3_LASTFM, BLISS_V3_LISTENBRAINZ and BLISS_V3_LIBRARY_SIGNALS"]
+    fn optimizer_scores_all_three_real_v3_providers_together() {
+        exercise_real_v3_providers(true);
+    }
+
+    fn exercise_real_v3_providers(include_library: bool) {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1976,7 +1986,7 @@ mod tests {
         ]}))
         .unwrap();
         std::fs::write(&artifact, &bytes).unwrap();
-        let configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
+        let mut configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
             {"id":"lastfm-guidance","program":lastfm,"spi_version":3,"timeout_ms":10000,
              "options":{"acquisition_mode":"artifact"},"artifacts":[{"kind":"resolved-lastfm-evidence-v1",
              "path":artifact,"sha256":format!("{:x}",Sha256::digest(&bytes))}],"resources":[]},
@@ -1984,7 +1994,7 @@ mod tests {
              "options":{"acquisition_mode":"listenbrainz","api_endpoint":endpoint,"store_path":dir.join("listenbrainz.sqlite"),
                 "request_deadline_ms":5000,"max_concurrent_requests":1},"artifacts":[],"resources":[]}
         ])).unwrap();
-        let policies: Vec<_> = [
+        let mut policies: Vec<_> = [
             ("lastfm-guidance", "lastfm_track"),
             ("listenbrainz-guidance", "listenbrainz_artist"),
         ]
@@ -1996,6 +2006,28 @@ mod tests {
             target_percent: None,
         })
         .collect();
+        if include_library {
+            let provider = std::env::var("BLISS_V3_LIBRARY_SIGNALS").unwrap();
+            let database = dir.join("persist.sqlite");
+            let db = rusqlite::Connection::open(&database).unwrap();
+            db.execute_batch("CREATE TABLE tracks_persistent(urlmd5 TEXT PRIMARY KEY, playCount INTEGER, lastPlayed INTEGER, added INTEGER); INSERT INTO tracks_persistent VALUES ('track-a', 1, 800, 100), ('track-b', 9, 900, 200);").unwrap();
+            drop(db);
+            let path = dir.join("candidate-identities.json");
+            let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"schema_identity":"eligible-candidate-identities-v1","candidates":[{"candidate_id":"candidate","lms_urlmd5":"track-a"},{"candidate_id":"other","lms_urlmd5":"track-b"}]})).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            configs.push(serde_json::from_value(serde_json::json!({
+                "id":"library-signals-guidance", "program":provider, "spi_version":3, "timeout_ms":10000,
+                "options":{"as_of_unix_seconds":1000},
+                "artifacts":[{"kind":"eligible-candidate-identities-v1","path":path,"sha256":format!("{:x}",Sha256::digest(&bytes))}],
+                "resources":[{"kind":"lms-persist-sqlite-v1","path":database,"access":"read_only"}]
+            })).unwrap());
+            policies.push(GuidancePolicyEntry {
+                provider_id: "library-signals-guidance".into(),
+                channel: "playcount".into(),
+                weight: -0.8,
+                target_percent: None,
+            });
+        }
         let anchors: Vec<Anchor> = serde_json::from_value(serde_json::json!([
             {"anchor_id":"seed","candidate_id":"seed","artist":"Seed Artist","artist_mbids":["seed-artist"]}
         ])).unwrap();
@@ -2008,10 +2040,19 @@ mod tests {
             "{:?}",
             host.diagnostics
         );
-        let candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
-            {"candidate_id":"candidate","artist":"Related Artist","artist_mbids":["related-artist"]}
+        let mut candidates: Vec<Candidate> = serde_json::from_value(serde_json::json!([
+            {"candidate_id":"candidate","artist":"Related Artist","artist_mbids":["related-artist"],"lms_urlmd5":"track-a"}
         ]))
         .unwrap();
+        if include_library {
+            candidates.push(
+                serde_json::from_value(
+                    serde_json::json!({"candidate_id":"other","lms_urlmd5":"track-b"}),
+                )
+                .unwrap(),
+            );
+        }
+        let index = BTreeMap::from([("candidate".into(), 0), ("other".into(), 1)]);
         let batch = host.score(
             "combined-score",
             ScoreContext {
@@ -2022,19 +2063,26 @@ mod tests {
             },
             candidates.clone(),
             &GuidanceWeights::from_policy(&policies),
-            &BTreeMap::from([("candidate".into(), 0)]),
+            &index,
         );
-        assert_eq!(batch.observed, 2, "{:?}", batch.diagnostics);
+        assert_eq!(
+            batch.observed,
+            if include_library { 4 } else { 2 },
+            "{:?}",
+            batch.diagnostics
+        );
         let providers: BTreeSet<_> = batch.contributions_by_candidate[&0]
             .iter()
             .map(|item| item.provider_id.as_str())
             .collect();
-        assert_eq!(
-            providers,
-            BTreeSet::from(["lastfm-guidance", "listenbrainz-guidance"])
-        );
+        let mut expected = BTreeSet::from(["lastfm-guidance", "listenbrainz-guidance"]);
+        if include_library {
+            expected.insert("library-signals-guidance");
+        }
+        assert_eq!(providers, expected);
         let explanation_keys: BTreeSet<_> = batch.contributions_by_candidate[&0]
             .iter()
+            .filter(|item| item.provider_id != "library-signals-guidance")
             .flat_map(|item| {
                 item.explanations
                     .iter()
@@ -2072,9 +2120,14 @@ mod tests {
             },
             candidates,
             &GuidanceWeights::from_policy(&policies),
-            &BTreeMap::from([("candidate".into(), 0)]),
+            &index,
         );
-        assert_eq!(again.observed, 2, "{:?}", again.diagnostics);
+        assert_eq!(
+            again.observed,
+            if include_library { 4 } else { 2 },
+            "{:?}",
+            again.diagnostics
+        );
         drop(host);
         worker.join().unwrap();
         // The provider may briefly retain the SQLite file in its persistence
