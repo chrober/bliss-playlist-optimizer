@@ -2,6 +2,8 @@
 import json
 import sys
 
+prepared = False
+bounded = len(sys.argv) > 1 and sys.argv[1] == 'bounded'
 for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
@@ -15,9 +17,16 @@ for line in sys.stdin:
                 {'channel': 'both', 'scopes': ['edge', 'global'], 'supported_host_policies': ['bounded_influence']},
             ],
         }
+        if bounded:
+            response['max_candidates_per_score'] = 200
+            for channel in response['channels']:
+                channel['required_capabilities'] = ['bounded_score_batches_v1']
     elif kind == 'prepare':
+        assert not prepared
+        prepared = True
         response = {'type': 'prepared', 'provider_id': 'mixed-provider', 'snapshot_id': 'test', 'diagnostics': {}}
     elif kind == 'score':
+        assert prepared and (not bounded or len(request['candidates']) <= 200)
         scope = request['context']['scope']
         channels = ['edge_only', 'both'] if scope == 'edge' else ['global_only', 'both']
         response = {

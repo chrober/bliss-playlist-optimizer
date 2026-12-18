@@ -331,6 +331,7 @@ struct Session {
 struct V3Session {
     prepare: V3GuidanceRequest,
     reports: Vec<V3NegotiationReport>,
+    max_candidates_per_score: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -561,7 +562,7 @@ impl Session {
             protocol: V3_PROTOCOL_NAME.into(),
             supported_scopes: vec!["global".into(), "edge".into()],
             supported_host_policies: vec!["bounded_influence".into(), "target_share".into()],
-            preparation_capabilities: vec![],
+            preparation_capabilities: vec!["bounded_score_batches_v1".into()],
             aggregation_capabilities: vec!["bounded_signal_families_v1".into()],
         };
         let line = self.request_raw(&describe)?;
@@ -634,7 +635,13 @@ impl Session {
                 ..
             } if provider_id == self.configured_id => {
                 retain_log_events(&mut self.log_events_v1, &diagnostics);
-                self.v3 = Some(V3Session { prepare, reports });
+                self.v3 = Some(V3Session {
+                    prepare,
+                    reports,
+                    max_candidates_per_score: manifest
+                        .max_candidates_per_score
+                        .map(|limit| limit.get() as usize),
+                });
                 self.prepared = true;
                 Ok(())
             }
@@ -747,6 +754,21 @@ impl Session {
             .collect();
         let batches = v3_score_batches(&state.reports, &context.scope, &selected);
         let reports = state.reports.clone();
+        let limit = state
+            .max_candidates_per_score
+            .unwrap_or(candidates.len().max(1));
+        let mut candidate_ids = BTreeSet::new();
+        if candidates
+            .iter()
+            .any(|candidate| !candidate_ids.insert(&candidate.candidate_id))
+        {
+            return Err("duplicate candidate identity across score batches".into());
+        }
+        let chunks: Vec<&[Candidate]> = if candidates.is_empty() {
+            vec![&[]]
+        } else {
+            candidates.chunks(limit).collect()
+        };
         let mut combined = Vec::new();
         for (index, (scope, accepted_channels)) in batches.into_iter().enumerate() {
             let report = reports
@@ -764,48 +786,55 @@ impl Session {
                         .retain(|id| anchors.iter().any(|anchor| anchor.anchor_id == *id));
                 }
             }
-            let score = V3GuidanceRequest::Score {
-                spi_version: V3_SPI_VERSION,
-                request_id: if index == 0 {
-                    request_id.into()
+            for (chunk_index, chunk) in chunks.iter().enumerate() {
+                let base_id = if index == 0 {
+                    request_id.to_owned()
                 } else {
                     format!("{request_id}-global")
-                },
-                context: batch_context,
-                candidates: candidates
-                    .iter()
-                    .cloned()
-                    .map(|candidate| V3Candidate {
-                        candidate,
-                        identities: vec![],
+                };
+                let score = V3GuidanceRequest::Score {
+                    spi_version: V3_SPI_VERSION,
+                    request_id: if chunk_index == 0 {
+                        base_id.clone()
+                    } else {
+                        format!("{base_id}-batch-{}", chunk_index + 1)
+                    },
+                    context: batch_context.clone(),
+                    candidates: chunk
+                        .iter()
+                        .cloned()
+                        .map(|candidate| V3Candidate {
+                            candidate,
+                            identities: vec![],
+                        })
+                        .collect(),
+                };
+                let encoded = serde_json::to_string(&score).map_err(|error| error.to_string())?;
+                bliss_playlist_guidance_spi::decode_v3_request(&encoded)
+                    .map_err(|error| format!("invalid v3 score request: {error}"))?;
+                let line = self.request_raw(&score)?;
+                let response = bliss_playlist_guidance_spi::decode_v3_scores(&line)
+                    .map_err(|error| format!("invalid v3 score response: {error}"))?;
+                bliss_playlist_guidance_spi::validate_v3_score_exchange(
+                    &prepare, &score, &response, report,
+                )
+                .map_err(str::to_owned)?;
+                retain_log_events(&mut self.log_events_v1, &response.diagnostics);
+                self.score_batches += 1;
+                self.returned_signals += response.signals.len() as u64;
+                let accepted: Vec<_> = response
+                    .signals
+                    .into_iter()
+                    .filter(|signal| accepted_channels.contains(&signal.signal.channel))
+                    .map(|signal| ProviderSignal {
+                        provider_id: self.configured_id.clone(),
+                        signal: signal.signal,
+                        explanations: signal.explanations,
                     })
-                    .collect(),
-            };
-            let encoded = serde_json::to_string(&score).map_err(|error| error.to_string())?;
-            bliss_playlist_guidance_spi::decode_v3_request(&encoded)
-                .map_err(|error| format!("invalid v3 score request: {error}"))?;
-            let line = self.request_raw(&score)?;
-            let response = bliss_playlist_guidance_spi::decode_v3_scores(&line)
-                .map_err(|error| format!("invalid v3 score response: {error}"))?;
-            bliss_playlist_guidance_spi::validate_v3_score_exchange(
-                &prepare, &score, &response, report,
-            )
-            .map_err(str::to_owned)?;
-            retain_log_events(&mut self.log_events_v1, &response.diagnostics);
-            self.score_batches += 1;
-            self.returned_signals += response.signals.len() as u64;
-            let accepted: Vec<_> = response
-                .signals
-                .into_iter()
-                .filter(|signal| accepted_channels.contains(&signal.signal.channel))
-                .map(|signal| ProviderSignal {
-                    provider_id: self.configured_id.clone(),
-                    signal: signal.signal,
-                    explanations: signal.explanations,
-                })
-                .collect();
-            self.accepted_signals += accepted.len() as u64;
-            combined.extend(accepted);
+                    .collect();
+                self.accepted_signals += accepted.len() as u64;
+                combined.extend(accepted);
+            }
         }
         Ok(combined)
     }
@@ -1420,6 +1449,121 @@ mod tests {
         );
     }
     #[test]
+    fn v3_batches_large_candidate_cohort_in_one_provider_session() {
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-bounded-provider.py");
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"bounded-provider", "program":"python", "args":[provider], "spi_version":3,
+            "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000
+        }))
+        .unwrap();
+        let policy = [GuidancePolicyEntry {
+            provider_id: "bounded-provider".into(),
+            channel: "rating".into(),
+            weight: 0.5,
+            target_percent: None,
+        }];
+        let mut session = Session::start(&config).unwrap();
+        session.prepare_v3("job", vec![], &policy).unwrap();
+        let candidates: Vec<Candidate> = (0..201)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({"candidate_id":format!("c{i:03}")}))
+                    .unwrap()
+            })
+            .collect();
+        let context = ScoreContext {
+            scope: GuidanceScope::Global,
+            left_anchor_id: None,
+            right_anchor_id: None,
+            context_track_ids: vec![],
+        };
+        let signals = session.score_v3("request", context, candidates).unwrap();
+        assert_eq!(signals.len(), 201);
+        assert_eq!(signals[0].signal.candidate_id, "c000");
+        assert_eq!(signals[200].signal.candidate_id, "c200");
+        assert_eq!(session.score_batches, 2);
+        for (count, expected_batches) in [(0, 1), (1, 1), (199, 1), (200, 1), (401, 3)] {
+            let candidates: Vec<Candidate> = (0..count)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({"candidate_id":format!("c{i:03}")}))
+                        .unwrap()
+                })
+                .collect();
+            let context = ScoreContext {
+                scope: GuidanceScope::Global,
+                left_anchor_id: None,
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            };
+            let before = session.score_batches;
+            let signals = session
+                .score_v3(&format!("boundary-{count}"), context, candidates)
+                .unwrap();
+            assert_eq!(signals.len(), count);
+            assert_eq!(session.score_batches - before, expected_batches);
+        }
+        let duplicate: Vec<Candidate> = (0..201).map(|i| serde_json::from_value(
+            serde_json::json!({"candidate_id":format!("c{:03}", if i == 200 { 0 } else { i })})).unwrap()).collect();
+        let context = ScoreContext {
+            scope: GuidanceScope::Global,
+            left_anchor_id: None,
+            right_anchor_id: None,
+            context_track_ids: vec![],
+        };
+        assert!(session.score_v3("duplicate", context, duplicate).is_err());
+        assert_eq!(session.close(), ReaderExit::Reaped);
+    }
+    #[test]
+    fn v3_later_batch_failure_does_not_apply_partial_guidance_and_reader_is_reaped() {
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-bounded-provider.py");
+        for mode in ["fail-second", "bad-second"] {
+            let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"bounded-provider", "program":"python", "args":[provider,mode], "spi_version":3,
+            "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000
+        })).unwrap();
+            let policy = [GuidancePolicyEntry {
+                provider_id: "bounded-provider".into(),
+                channel: "rating".into(),
+                weight: 0.5,
+                target_percent: None,
+            }];
+            let mut host = GuidanceHost::start(&[config]);
+            host.prepare("job", vec![], &policy);
+            let candidates: Vec<Candidate> = (0..201)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({"candidate_id":format!("c{i:03}")}))
+                        .unwrap()
+                })
+                .collect();
+            let indices = candidates
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.candidate_id.clone(), i))
+                .collect();
+            let context = ScoreContext {
+                scope: GuidanceScope::Global,
+                left_anchor_id: None,
+                right_anchor_id: None,
+                context_track_ids: vec![],
+            };
+            let result = host.score(
+                "request",
+                context,
+                candidates,
+                &GuidanceWeights::from_policy(&policy),
+                &indices,
+            );
+            assert!(result.adjustment_by_candidate.is_empty());
+            assert!(result.contributions_by_candidate.is_empty());
+            assert!(result
+                .diagnostics
+                .iter()
+                .any(|entry| entry.state == "failed"));
+            assert_eq!(host.sessions[0].close(), ReaderExit::Reaped);
+        }
+    }
+    #[test]
     fn conflicting_active_target_shares_are_suppressed_without_dropping_other_channels() {
         use super::*;
         use bliss_playlist_guidance_spi::negotiation::{ChannelDiagnostic, ChannelStatus};
@@ -1648,6 +1792,69 @@ mod tests {
             "fixture_match"
         );
         assert_eq!(contribution["explanations"][0]["parameters"]["count"], 2);
+    }
+
+    #[test]
+    fn v3_batched_edge_scoring_also_preserves_global_only_channels() {
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-mixed-provider.py");
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"mixed-provider", "program":"python", "args":[provider,"bounded"], "spi_version":3,
+            "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000
+        }))
+        .unwrap();
+        let policy: Vec<_> = ["edge_only", "global_only", "both"]
+            .into_iter()
+            .map(|channel| GuidancePolicyEntry {
+                provider_id: "mixed-provider".into(),
+                channel: channel.into(),
+                weight: 0.1,
+                target_percent: None,
+            })
+            .collect();
+        let anchors: Vec<Anchor> = serde_json::from_value(serde_json::json!([
+            {"anchor_id":"left","candidate_id":"left"}, {"anchor_id":"right","candidate_id":"right"}
+        ]))
+        .unwrap();
+        let mut host = GuidanceHost::start(&[config]);
+        host.prepare("job", anchors, &policy);
+        let candidates: Vec<Candidate> = (0..201)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({"candidate_id":format!("c{i:03}")}))
+                    .unwrap()
+            })
+            .collect();
+        let indices = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.candidate_id.clone(), i))
+            .collect();
+        let context = ScoreContext {
+            scope: GuidanceScope::Edge,
+            left_anchor_id: Some("left".into()),
+            right_anchor_id: Some("right".into()),
+            context_track_ids: vec![],
+        };
+        let result = host.score(
+            "mixed",
+            context,
+            candidates,
+            &GuidanceWeights::from_policy(&policy),
+            &indices,
+        );
+        assert_eq!(host.sessions[0].score_batches, 4);
+        assert_eq!(result.contributions_by_candidate.len(), 201);
+        for index in [0, 199, 200] {
+            let channels: BTreeSet<_> = result.contributions_by_candidate[&index]
+                .iter()
+                .map(|c| c.channel.as_str())
+                .collect();
+            assert_eq!(
+                channels,
+                BTreeSet::from(["edge_only", "global_only", "both"])
+            );
+        }
+        assert_eq!(host.sessions[0].close(), ReaderExit::Reaped);
     }
 
     #[test]

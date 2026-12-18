@@ -249,6 +249,13 @@ events, and diagnostics in the native artifact. Provider-neutral signals are
 applied by the planner's Bliss-first candidate policy; they cannot admit a
 candidate rejected by acoustic or hard constraints.
 
+For SPI v3, a provider can negotiate a maximum candidate count per score
+request. The optimizer sends larger cohorts as bounded batches within the same
+prepared session, validates each response against its batch, and preserves the
+edge and global scoring passes. A failed or invalid batch makes that provider's
+entire scoring call neutral; earlier batches are not partially applied. Reader
+resources remain leased until the process lifecycle confirms cleanup.
+
 Adaptive transition scores are cached privately within each restart. Independent
 restarts run through indexed Rayon iteration and are reduced with stable
 tie-breaking, so results are byte-identical across worker counts. By default the
