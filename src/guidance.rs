@@ -1563,6 +1563,80 @@ mod tests {
             assert_eq!(host.sessions[0].close(), ReaderExit::Reaped);
         }
     }
+
+    #[test]
+    fn failing_v3_provider_does_not_discard_healthy_provider_guidance() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/synthetic");
+        let failed = fixtures.join("guidance-v3-bounded-provider.py");
+        let healthy = fixtures.join("guidance-v3-target-provider.py");
+        let configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
+            {"id":"bounded-provider", "program":"python", "args":[failed,"fail-second"],
+             "spi_version":3, "timeout_ms":5000},
+            {"id":"one", "program":"python", "args":[healthy,"one"],
+             "spi_version":3, "timeout_ms":5000}
+        ]))
+        .unwrap();
+        let policy = [
+            GuidancePolicyEntry {
+                provider_id: "bounded-provider".into(),
+                channel: "rating".into(),
+                weight: 0.5,
+                target_percent: None,
+            },
+            GuidancePolicyEntry {
+                provider_id: "one".into(),
+                channel: "track".into(),
+                weight: 0.5,
+                target_percent: None,
+            },
+        ];
+        let mut host = GuidanceHost::start(&configs);
+        host.prepare("job", vec![], &policy);
+        let candidates: Vec<Candidate> = (0..201)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({"candidate_id":format!("c{i:03}")}))
+                    .unwrap()
+            })
+            .collect();
+        let indices = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, candidate)| (candidate.candidate_id.clone(), i))
+            .collect();
+        let context = ScoreContext {
+            scope: GuidanceScope::Global,
+            left_anchor_id: None,
+            right_anchor_id: None,
+            context_track_ids: vec![],
+        };
+        let result = host.score(
+            "request",
+            context,
+            candidates,
+            &GuidanceWeights::from_policy(&policy),
+            &indices,
+        );
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|entry| entry.configured_id == "bounded-provider" && entry.state == "failed"));
+        assert_eq!(result.contributions_by_candidate.len(), 201);
+        assert!(result
+            .contributions_by_candidate
+            .values()
+            .flatten()
+            .all(|entry| entry.provider_id == "one"));
+        assert_eq!(result.adjustment_by_candidate.len(), 201);
+        assert!(result
+            .adjustment_by_candidate
+            .values()
+            .all(|adjustment| (*adjustment - 0.25).abs() < 1e-12));
+        let readers = host.finish_readers();
+        assert_eq!(readers.len(), 2);
+        assert!(readers
+            .iter()
+            .all(|reader| reader.state == ReaderExit::Reaped));
+    }
     #[test]
     fn conflicting_active_target_shares_are_suppressed_without_dropping_other_channels() {
         use super::*;
