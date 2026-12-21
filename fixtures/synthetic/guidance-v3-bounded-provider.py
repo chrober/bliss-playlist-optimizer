@@ -1,11 +1,13 @@
 """Synthetic provider enforcing score batches within a single session."""
 import json
 import sys
+import time
 
 prepared = False
 score_count = 0
 fail_second = len(sys.argv) > 1 and sys.argv[1] == 'fail-second'
 bad_second = len(sys.argv) > 1 and sys.argv[1] == 'bad-second'
+timeout_second = len(sys.argv) > 1 and sys.argv[1] == 'timeout-second'
 for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
@@ -23,6 +25,8 @@ for line in sys.stdin:
     elif kind == 'score':
         assert prepared and len(request['candidates']) <= 200
         score_count += 1
+        if timeout_second and score_count == 2:
+            time.sleep(15)
         if fail_second and score_count == 2:
             response = {'type': 'error', 'provider_id': 'bounded-provider', 'code': 'fixture', 'message': 'second batch failed'}
         else:
