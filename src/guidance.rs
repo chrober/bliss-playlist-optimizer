@@ -1571,9 +1571,9 @@ mod tests {
         let healthy = fixtures.join("guidance-v3-target-provider.py");
         let configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
             {"id":"bounded-provider", "program":"python", "args":[failed,"fail-second"],
-             "spi_version":3, "timeout_ms":5000},
+             "spi_version":3, "options":{}, "timeout_ms":5000},
             {"id":"one", "program":"python", "args":[healthy,"one"],
-             "spi_version":3, "timeout_ms":5000}
+             "spi_version":3, "options":{}, "timeout_ms":5000}
         ]))
         .unwrap();
         let policy = [
@@ -1620,7 +1620,12 @@ mod tests {
             .diagnostics
             .iter()
             .any(|entry| entry.configured_id == "bounded-provider" && entry.state == "failed"));
-        assert_eq!(result.contributions_by_candidate.len(), 201);
+        assert_eq!(
+            result.contributions_by_candidate.len(),
+            201,
+            "{:?}",
+            result.diagnostics
+        );
         assert!(result
             .contributions_by_candidate
             .values()
