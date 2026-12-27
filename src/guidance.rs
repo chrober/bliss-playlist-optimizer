@@ -30,6 +30,48 @@ const LOG_EVENTS_KEY: &str = "log_events_v1";
 const LOG_EVENT_VERSION: &str = "guidance_log_event_v1";
 const MAX_LOG_EVENTS: usize = 64;
 const MAX_LOG_EVENT_BYTES: usize = 16 * 1024;
+const PROVIDER_ENV_KEY: &str = "BLISS_GUIDANCE_PROVIDER_ENV_V1";
+const MAX_PROVIDER_ENV_BYTES: usize = 16 * 1024;
+type ProviderEnvironments = BTreeMap<String, BTreeMap<String, String>>;
+
+fn provider_environments() -> Result<Option<ProviderEnvironments>, &'static str> {
+    let Some(value) = std::env::var_os(PROVIDER_ENV_KEY) else {
+        return Ok(None);
+    };
+    let value = value
+        .into_string()
+        .map_err(|_| "invalid provider environment")?;
+    if value.len() > MAX_PROVIDER_ENV_BYTES {
+        return Err("provider environment is too large");
+    }
+    let values: ProviderEnvironments =
+        serde_json::from_str(&value).map_err(|_| "invalid provider environment")?;
+    if values.len() > 64 {
+        return Err("too many provider environments");
+    }
+    for (provider, environment) in &values {
+        if provider.is_empty()
+            || provider.len() > 128
+            || environment.len() > 64
+            || !provider
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
+            return Err("invalid provider environment");
+        }
+        for (key, value) in environment {
+            if key.is_empty()
+                || key.len() > 128
+                || key.eq_ignore_ascii_case(PROVIDER_ENV_KEY)
+                || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || value.contains('\0')
+            {
+                return Err("invalid provider environment");
+            }
+        }
+    }
+    Ok(Some(values))
+}
 #[allow(dead_code)] // Used by the Task 5 shared planner boundary.
 const GUIDANCE_CAP: f64 = 0.75;
 
@@ -348,7 +390,15 @@ pub(crate) struct ReaderLifecycle {
 }
 
 impl Session {
+    #[cfg(test)]
     fn start(config: &GuidanceAddonConfig) -> Result<Self, String> {
+        Self::start_with_environment(config, None)
+    }
+
+    fn start_with_environment(
+        config: &GuidanceAddonConfig,
+        environments: Option<&ProviderEnvironments>,
+    ) -> Result<Self, String> {
         if config.resources_v3.is_some()
             && (config.spi_version != V3_SPI_VERSION || !config.resources.is_empty())
         {
@@ -363,8 +413,17 @@ impl Session {
                 config.spi_version
             ));
         }
-        let mut child = Command::new(&config.program)
-            .args(&config.args)
+        let mut command = Command::new(&config.program);
+        command.args(&config.args).env_remove(PROVIDER_ENV_KEY);
+        if let Some(environments) = environments {
+            for key in environments.values().flat_map(|values| values.keys()) {
+                command.env_remove(key);
+            }
+            if let Some(environment) = environments.get(&config.id) {
+                command.envs(environment);
+            }
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -949,8 +1008,13 @@ impl GuidanceHost {
                 .map(|(id, _)| id.to_owned())
                 .collect(),
         };
+        let environments = provider_environments();
         for config in configs {
-            match Session::start(config) {
+            let result = match &environments {
+                Ok(values) => Session::start_with_environment(config, values.as_ref()),
+                Err(message) => Err((*message).to_owned()),
+            };
+            match result {
                 Ok(session) => host.sessions.push(session),
                 Err(message) => host.diagnostics.push(AddonDiagnostic {
                     configured_id: config.id.clone(),
@@ -1371,6 +1435,90 @@ fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_private_environment_never_starts_a_provider_or_reports_secrets() {
+        use super::*;
+        let marker = "BLISS_TEST_MALFORMED_ENV_CHILD";
+        if std::env::var_os(marker).is_some() {
+            let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+                "id":"first", "program":"python", "spi_version":3,
+                "args":["-c", "raise RuntimeError('provider must not start')"]
+            }))
+            .unwrap();
+            let host = GuidanceHost::start(&[config]);
+            assert!(host.sessions.is_empty());
+            assert_eq!(host.diagnostics.len(), 1);
+            assert!(!format!("{:?}", host.diagnostics).contains("fake-secret"));
+            return;
+        }
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "guidance::tests::malformed_private_environment_never_starts_a_provider_or_reports_secrets"])
+            .env(marker, "1")
+            .env("BLISS_GUIDANCE_PROVIDER_ENV_V1", "{fake-secret")
+            .output().unwrap();
+        assert!(result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("fake-secret"));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("fake-secret"));
+    }
+    #[test]
+    fn provider_private_environments_do_not_leak_to_siblings() {
+        use super::*;
+        let marker = "BLISS_TEST_PRIVATE_ENV_CHILD";
+        if let Some(directory) = std::env::var_os(marker) {
+            let script = "import json,os,sys; open(sys.argv[1],'w').write(json.dumps({k:os.environ.get(k) for k in ['PRIVATE_A','PRIVATE_B','BLISS_GUIDANCE_PROVIDER_ENV_V1']})); sys.stdin.readline(); print('{}',flush=True)";
+            let configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
+                {"id":"first", "program":"python", "spi_version":3, "timeout_ms":2000,
+                 "args":["-c",script,std::path::Path::new(&directory).join("first.json")]},
+                {"id":"second", "program":"python", "spi_version":3, "timeout_ms":2000,
+                 "args":["-c",script,std::path::Path::new(&directory).join("second.json")]}
+            ]))
+            .unwrap();
+            let mut host = GuidanceHost::start(&configs);
+            assert_eq!(host.sessions.len(), 2);
+            assert!(host
+                .sessions
+                .iter_mut()
+                .all(|session| session.close() == ReaderExit::Reaped));
+            return;
+        }
+        let directory = std::env::temp_dir().join(
+            format!(
+                "guidance-env-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )
+            .replace(['(', ')'], ""),
+        );
+        std::fs::create_dir(&directory).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "guidance::tests::provider_private_environments_do_not_leak_to_siblings",
+            ])
+            .env(marker, &directory)
+            .env(
+                "BLISS_GUIDANCE_PROVIDER_ENV_V1",
+                r#"{"first":{"PRIVATE_A":"first-secret"},"second":{"PRIVATE_B":"second-secret"}}"#,
+            )
+            .env("PRIVATE_A", "ambient-a")
+            .env("PRIVATE_B", "ambient-b")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        let first: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("first.json")).unwrap()).unwrap();
+        let second: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("second.json")).unwrap()).unwrap();
+        assert_eq!(
+            first,
+            serde_json::json!({"PRIVATE_A":"first-secret","PRIVATE_B":null,"BLISS_GUIDANCE_PROVIDER_ENV_V1":null})
+        );
+        assert_eq!(
+            second,
+            serde_json::json!({"PRIVATE_A":null,"PRIVATE_B":"second-secret","BLISS_GUIDANCE_PROVIDER_ENV_V1":null})
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn close_allows_provider_to_finish_after_its_close_response() {
         use super::*;

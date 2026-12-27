@@ -2235,7 +2235,7 @@ fn usage() -> &'static str {
 
 fn version_metadata_json() -> String {
     format!(
-        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{VERSION}\",\"core_api\":\"0.1\",\"progress_sidecar\":true,\"trusted_request\":true,\"genre_policy\":true,\"candidate_library_scope\":true,\"destination_blocks\":true,\"guidance_spi_v2\":true,\"guidance_v3_reader_lifecycle_v1\":true,\"fixed_gap_count_v1\":true,\"repeat_window_repair_v1\":true,\"duration_extension_v1\":true,\"automatic_improvement_v1\":true,\"bounded_signal_families_v1\":true}}"
+        "{{\"schema_version\":1,\"program\":\"{PROGRAM}\",\"version\":\"{VERSION}\",\"core_api\":\"0.1\",\"progress_sidecar\":true,\"trusted_request\":true,\"genre_policy\":true,\"candidate_library_scope\":true,\"destination_blocks\":true,\"guidance_spi_v2\":true,\"guidance_v3_reader_lifecycle_v1\":true,\"guidance_provider_env_v1\":true,\"fixed_gap_count_v1\":true,\"repeat_window_repair_v1\":true,\"duration_extension_v1\":true,\"automatic_improvement_v1\":true,\"bounded_signal_families_v1\":true}}"
     )
 }
 
@@ -8817,6 +8817,7 @@ mod tests {
     fn version_metadata_advertises_v3_reader_lifecycle() {
         let metadata: Value = serde_json::from_str(&version_metadata_json()).unwrap();
         assert_eq!(metadata["guidance_v3_reader_lifecycle_v1"], true);
+        assert_eq!(metadata["guidance_provider_env_v1"], true);
     }
 
     #[test]
