@@ -75,12 +75,11 @@ can return them to the owning provider plugin. The optimizer does not render
 or rewrite provider log text.
 
 The v3 development branch also transports full resource consistency descriptors.
-For successful route and bridge results, `guidance_reader_lifecycle` reports `reaped` or
-`unconfirmed` after each uniquely identified v3 reader is closed. This is
-reader-exit evidence, not proof of successful scoring. Consumers must bind it
-to the exact job and request and retain any resource lease when the result or
-an unambiguous `reaped` entry is missing. Lease handling in consuming hosts and
-recovery after cancellation or transport loss are still under development.
+Successful route and bridge results report `guidance_reader_lifecycle` for
+uniquely identified v3 readers. A process that exited is `reaped`; a launch
+rejected before a process started is `not_started`. Neither proves successful
+scoring. Bind the result to the exact job and request. Retain the resource
+lease on `unconfirmed`, missing or ambiguous evidence, including transport loss.
 
 ## Common commands
 

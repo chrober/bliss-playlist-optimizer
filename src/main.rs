@@ -11411,14 +11411,17 @@ mod tests {
             errors.is_empty(),
             "actual v3 bridge result must satisfy its published schema: {errors:?}"
         );
-        // A provider that failed to start, or an ambiguous duplicated ID,
-        // must never yield a proof that a host could attach to another lease.
+        // A failed spawn proves absence only if the configured ID is unique.
         let valid_addon = request["guidance_addons"][0].clone();
         request["guidance_addons"][0]["program"] =
             serde_json::json!("provider-that-does-not-exist");
         fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
         let result = serde_json::to_value(analyze_bridge_request(&path).unwrap()).unwrap();
-        assert!(result.get("guidance_reader_lifecycle").is_none());
+        assert_eq!(
+            result["guidance_reader_lifecycle"],
+            serde_json::json!([{"provider_id":"one","state":"not_started"}])
+        );
+        assert!(validator.is_valid(&result));
         request["guidance_addons"] =
             serde_json::json!([valid_addon, request["guidance_addons"][0]]);
         fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();

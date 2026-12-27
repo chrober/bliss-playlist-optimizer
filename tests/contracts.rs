@@ -31,17 +31,27 @@ fn guidance_contribution_schema_accepts_bounded_structured_explanations() {
 }
 
 #[test]
-fn bridge_reader_lifecycle_schema_rejects_unproven_states() {
-    let root = read_json(&repository_path(
+fn reader_lifecycle_schemas_reject_unproven_states() {
+    for path in [
         "schemas/bridge-analysis-artifact-v1.schema.json",
-    ));
-    let validator =
-        jsonschema::validator_for(&root["properties"]["guidance_reader_lifecycle"]).unwrap();
-    assert!(validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"reaped"}])));
-    assert!(validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"unconfirmed"}])));
-    assert!(!validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"timed_out"}])));
-    assert!(!validator
-        .is_valid(&serde_json::json!([{"provider_id":"one","state":"reaped","extra":true}])));
+        "schemas/route-artifact-v1.schema.json",
+    ] {
+        let root = read_json(&repository_path(path));
+        let validator =
+            jsonschema::validator_for(&root["properties"]["guidance_reader_lifecycle"]).unwrap();
+        assert!(validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"reaped"}])));
+        assert!(
+            validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"not_started"}]))
+        );
+        assert!(
+            validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"unconfirmed"}]))
+        );
+        assert!(
+            !validator.is_valid(&serde_json::json!([{"provider_id":"one","state":"timed_out"}]))
+        );
+        assert!(!validator
+            .is_valid(&serde_json::json!([{"provider_id":"one","state":"reaped","extra":true}])));
+    }
 }
 
 #[test]

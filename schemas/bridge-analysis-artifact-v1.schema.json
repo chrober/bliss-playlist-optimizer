@@ -121,7 +121,7 @@
         "required": ["provider_id", "state"],
         "properties": {
           "provider_id": { "type": "string", "minLength": 1 },
-          "state": { "enum": ["reaped", "unconfirmed"] }
+          "state": { "enum": ["reaped", "not_started", "unconfirmed"] }
         }
       }
     },

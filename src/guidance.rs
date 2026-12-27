@@ -379,6 +379,7 @@ struct V3Session {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReaderExit {
+    NotStarted,
     Reaped,
     Unconfirmed,
 }
@@ -389,29 +390,43 @@ pub(crate) struct ReaderLifecycle {
     state: ReaderExit,
 }
 
+#[derive(Debug)]
+struct StartFailure {
+    state: ReaderExit,
+    message: String,
+}
+
+impl StartFailure {
+    fn before_spawn(message: impl Into<String>) -> Self {
+        Self {
+            state: ReaderExit::NotStarted,
+            message: message.into(),
+        }
+    }
+}
+
 impl Session {
     #[cfg(test)]
     fn start(config: &GuidanceAddonConfig) -> Result<Self, String> {
-        Self::start_with_environment(config, None)
+        Self::start_with_environment(config, None).map_err(|error| error.message)
     }
 
     fn start_with_environment(
         config: &GuidanceAddonConfig,
         environments: Option<&ProviderEnvironments>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StartFailure> {
         if config.resources_v3.is_some()
             && (config.spi_version != V3_SPI_VERSION || !config.resources.is_empty())
         {
-            return Err(
-                "v3 resources require a v3 session and cannot be mixed with legacy resources"
-                    .into(),
-            );
+            return Err(StartFailure::before_spawn(
+                "v3 resources require a v3 session and cannot be mixed with legacy resources",
+            ));
         }
         if !matches!(config.spi_version, SPI_VERSION | V3_SPI_VERSION) {
-            return Err(format!(
+            return Err(StartFailure::before_spawn(format!(
                 "unsupported guidance SPI version {}",
                 config.spi_version
-            ));
+            )));
         }
         let mut command = Command::new(&config.program);
         command.args(&config.args).env_remove(PROVIDER_ENV_KEY);
@@ -428,15 +443,21 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("cannot start '{}': {error}", config.program))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "guidance addon stdin was not piped".to_owned())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "guidance addon stdout was not piped".to_owned())?;
+            .map_err(|error| {
+                StartFailure::before_spawn(format!("cannot start '{}': {error}", config.program))
+            })?;
+        // After spawn, even a setup error requires explicit reader termination.
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return Err(StartFailure {
+                state: if matches!(child.try_wait(), Ok(Some(_))) {
+                    ReaderExit::Reaped
+                } else {
+                    ReaderExit::Unconfirmed
+                },
+                message: "guidance addon stdio was not piped".to_owned(),
+            });
+        };
         let (sender, responses) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -946,6 +967,7 @@ pub(crate) struct GuidanceHost {
     pub diagnostics: Vec<AddonDiagnostic>,
     conflicting_targets: BTreeSet<(String, String)>,
     unique_reader_ids: BTreeSet<String>,
+    startup_outcomes: Vec<ReaderLifecycle>,
 }
 
 fn conflicting_target_channels<'a>(
@@ -990,6 +1012,7 @@ impl GuidanceHost {
                 provider_id: session.configured_id.clone(),
                 state: session.close(),
             })
+            .chain(self.startup_outcomes.drain(..))
             .collect()
     }
 
@@ -1000,6 +1023,7 @@ impl GuidanceHost {
         }
         let mut host = Self {
             sessions: Vec::new(),
+            startup_outcomes: Vec::new(),
             diagnostics: Vec::new(),
             conflicting_targets: BTreeSet::new(),
             unique_reader_ids: counts
@@ -1012,21 +1036,31 @@ impl GuidanceHost {
         for config in configs {
             let result = match &environments {
                 Ok(values) => Session::start_with_environment(config, values.as_ref()),
-                Err(message) => Err((*message).to_owned()),
+                Err(message) => Err(StartFailure::before_spawn(*message)),
             };
             match result {
                 Ok(session) => host.sessions.push(session),
-                Err(message) => host.diagnostics.push(AddonDiagnostic {
-                    configured_id: config.id.clone(),
-                    provider_id: None,
-                    state: "failed",
-                    message: Some(message),
-                    prepared: false,
-                    score_batches: 0,
-                    returned_signals: 0,
-                    accepted_signals: 0,
-                    log_events_v1: Vec::new(),
-                }),
+                Err(error) => {
+                    if config.spi_version == V3_SPI_VERSION
+                        && host.unique_reader_ids.contains(&config.id)
+                    {
+                        host.startup_outcomes.push(ReaderLifecycle {
+                            provider_id: config.id.clone(),
+                            state: error.state,
+                        });
+                    }
+                    host.diagnostics.push(AddonDiagnostic {
+                        configured_id: config.id.clone(),
+                        provider_id: None,
+                        state: "failed",
+                        message: Some(error.message),
+                        prepared: false,
+                        score_batches: 0,
+                        returned_signals: 0,
+                        accepted_signals: 0,
+                        log_events_v1: Vec::new(),
+                    });
+                }
             }
         }
         host
@@ -1436,6 +1470,28 @@ fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn missing_provider_proves_no_start_only_for_unique_v3_readers() {
+        use super::*;
+        let addon = |id: &str, version: u32| -> GuidanceAddonConfig {
+            serde_json::from_value(serde_json::json!({
+                "id":id, "program":"./this-provider-does-not-exist", "spi_version":version
+            }))
+            .unwrap()
+        };
+        let mut host = GuidanceHost::start(&[
+            addon("one", 3),
+            addon("two", 2),
+            addon("three", 3),
+            addon("three", 3),
+        ]);
+        assert_eq!(host.diagnostics.len(), 4);
+        assert_eq!(
+            serde_json::to_value(host.finish_readers()).unwrap(),
+            serde_json::json!([{"provider_id":"one","state":"not_started"}])
+        );
+    }
+
+    #[test]
     fn malformed_private_environment_never_starts_a_provider_or_reports_secrets() {
         use super::*;
         let marker = "BLISS_TEST_MALFORMED_ENV_CHILD";
@@ -1445,18 +1501,29 @@ mod tests {
                 "args":["-c", "raise RuntimeError('provider must not start')"]
             }))
             .unwrap();
-            let host = GuidanceHost::start(&[config]);
+            let mut host = GuidanceHost::start(std::slice::from_ref(&config));
             assert!(host.sessions.is_empty());
             assert_eq!(host.diagnostics.len(), 1);
             assert!(!format!("{:?}", host.diagnostics).contains("fake-secret"));
+            assert_eq!(
+                serde_json::to_value(host.finish_readers()).unwrap(),
+                serde_json::json!([{"provider_id":"first","state":"not_started"}])
+            );
+            assert!(GuidanceHost::start(&[config.clone(), config])
+                .finish_readers()
+                .is_empty());
             return;
         }
         let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "guidance::tests::malformed_private_environment_never_starts_a_provider_or_reports_secrets"])
+            .args(["--nocapture", "--exact", "guidance::tests::malformed_private_environment_never_starts_a_provider_or_reports_secrets"])
             .env(marker, "1")
             .env("BLISS_GUIDANCE_PROVIDER_ENV_V1", "{fake-secret")
             .output().unwrap();
-        assert!(result.status.success());
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         assert!(!String::from_utf8_lossy(&result.stdout).contains("fake-secret"));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("fake-secret"));
     }
