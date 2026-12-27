@@ -1465,7 +1465,7 @@ mod tests {
         use super::*;
         let marker = "BLISS_TEST_PRIVATE_ENV_CHILD";
         if let Some(directory) = std::env::var_os(marker) {
-            let script = "import json,os,sys; open(sys.argv[1],'w').write(json.dumps({k:os.environ.get(k) for k in ['PRIVATE_A','PRIVATE_B','BLISS_GUIDANCE_PROVIDER_ENV_V1']})); sys.stdin.readline(); print('{}',flush=True)";
+            let script = "import json,os,sys; open(sys.argv[1],'w').write(json.dumps({k:os.environ.get(k) for k in ['PRIVATE_A','PRIVATE_B','SHARED_KEY','BLISS_GUIDANCE_PROVIDER_ENV_V1']})); sys.stdin.readline(); print('{}',flush=True)";
             let configs: Vec<GuidanceAddonConfig> = serde_json::from_value(serde_json::json!([
                 {"id":"first", "program":"python", "spi_version":3, "timeout_ms":2000,
                  "args":["-c",script,std::path::Path::new(&directory).join("first.json")]},
@@ -1498,7 +1498,7 @@ mod tests {
             .env(marker, &directory)
             .env(
                 "BLISS_GUIDANCE_PROVIDER_ENV_V1",
-                r#"{"first":{"PRIVATE_A":"first-secret"},"second":{"PRIVATE_B":"second-secret"}}"#,
+                r#"{"first":{"PRIVATE_A":"first-secret","SHARED_KEY":"first"},"second":{"PRIVATE_B":"second-secret","SHARED_KEY":"second"}}"#,
             )
             .env("PRIVATE_A", "ambient-a")
             .env("PRIVATE_B", "ambient-b")
@@ -1511,11 +1511,11 @@ mod tests {
             serde_json::from_slice(&std::fs::read(directory.join("second.json")).unwrap()).unwrap();
         assert_eq!(
             first,
-            serde_json::json!({"PRIVATE_A":"first-secret","PRIVATE_B":null,"BLISS_GUIDANCE_PROVIDER_ENV_V1":null})
+            serde_json::json!({"PRIVATE_A":"first-secret","PRIVATE_B":null,"SHARED_KEY":"first","BLISS_GUIDANCE_PROVIDER_ENV_V1":null})
         );
         assert_eq!(
             second,
-            serde_json::json!({"PRIVATE_A":null,"PRIVATE_B":"second-secret","BLISS_GUIDANCE_PROVIDER_ENV_V1":null})
+            serde_json::json!({"PRIVATE_A":null,"PRIVATE_B":"second-secret","SHARED_KEY":"second","BLISS_GUIDANCE_PROVIDER_ENV_V1":null})
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

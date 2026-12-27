@@ -256,6 +256,17 @@ edge and global scoring passes. A failed or invalid batch makes that provider's
 entire scoring call neutral; earlier batches are not partially applied. Reader
 resources remain leased until the process lifecycle confirms cleanup.
 
+A trusted host can supply provider-specific launch environments through the
+`BLISS_GUIDANCE_PROVIDER_ENV_V1` process environment variable. Its JSON object
+maps native provider IDs to environment-variable maps; it is not part of the
+optimizer request or native JSONL protocol. The optimizer removes the envelope
+and all declared provider-specific keys from each child environment, then adds
+only that provider's values. A malformed or oversized envelope prevents
+providers from starting. `version --json` advertises this behavior through
+`guidance_provider_env_v1` so a host can avoid sending credentials to an older
+optimizer. The environment is still visible to suitably privileged processes;
+this isolates child environments, not mutually untrusted operating-system users.
+
 Adaptive transition scores are cached privately within each restart. Independent
 restarts run through indexed Rayon iteration and are reduced with stable
 tie-breaking, so results are byte-identical across worker counts. By default the
