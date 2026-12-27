@@ -15,3 +15,36 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  real-v3-providers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: chrober/bliss-guidance-listenbrainz
+          ref: 5880e3b2180c9998c1022fad0e941cf3583ce981
+          path: integration/listenbrainz
+      - uses: actions/checkout@v4
+        with:
+          repository: chrober/bliss-guidance-lastfm
+          ref: c4f15b328e59c60efab7a700e4ca0c1b6ca509cd
+          path: integration/lastfm
+      - uses: actions/checkout@v4
+        with:
+          repository: chrober/bliss-guidance-library-signals
+          ref: 8d78f0eb7889b3c562c094003a2d7f70ac9b146f
+          path: integration/library-signals
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Run real SPIv3 providers against isolated SQLite and loopback fixtures
+        env:
+          BLISS_GUIDANCE_LASTFM_API_KEY: test-key
+        run: |
+          set -euo pipefail
+          for provider in library-signals lastfm listenbrainz; do
+            cargo build --locked --manifest-path "integration/$provider/Cargo.toml"
+          done
+          export BLISS_V3_LIBRARY_SIGNALS="$PWD/integration/library-signals/target/debug/bliss-guidance-library-signals"
+          export BLISS_V3_LASTFM="$PWD/integration/lastfm/target/debug/bliss-guidance-lastfm"
+          export BLISS_V3_LISTENBRAINZ="$PWD/integration/listenbrainz/target/debug/bliss-guidance-listenbrainz"
+          cargo test --locked --bin bliss-playlist-optimizer guidance::tests::optimizer_ -- --ignored --test-threads=1
