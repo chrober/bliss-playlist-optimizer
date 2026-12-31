@@ -848,7 +848,11 @@ impl Session {
                 },
             )
             .is_err();
-        if incomplete_edge {
+        if incomplete_edge
+            && v3_score_batches(&state.reports, &GuidanceScope::Edge, &selected)
+                .iter()
+                .any(|(scope, _)| *scope == GuidanceScope::Edge)
+        {
             self.incomplete_edge_context = true;
         }
         let scope = if incomplete_edge {
@@ -2693,6 +2697,17 @@ mod tests {
             .diagnostics
             .iter()
             .all(|item| item.state == "prepared"));
+        if include_library {
+            let library = dynamic
+                .diagnostics
+                .iter()
+                .find(|item| item.configured_id == "library-signals-guidance")
+                .unwrap();
+            assert!(
+                library.message.is_none(),
+                "a global-only provider loses no edge context: {library:?}"
+            );
+        }
         let explanation_keys: BTreeSet<_> = batch.contributions_by_candidate[&0]
             .iter()
             .filter(|item| item.provider_id != "library-signals-guidance")
