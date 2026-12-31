@@ -256,6 +256,16 @@ edge and global scoring passes. A failed or invalid batch makes that provider's
 entire scoring call neutral; earlier batches are not partially applied. Reader
 resources remain leased until the process lifecycle confirms cleanup.
 
+SPI v3 score contexts may reference only anchors declared at preparation.
+During multi-gap improvement, an inserted spacing track may become a new
+transition endpoint after preparation. In that case the optimizer does not
+fabricate an edge: it scores using the provider's negotiated global scope and
+the available prepared context, or uses neutral guidance if no global channel
+is available. The prepared-provider diagnostic records this limitation, and
+the session remains available for subsequent complete edge contexts. Obtaining
+new edge-specific evidence for inserted tracks requires a separate preparation
+capability; this fallback does not claim to provide it.
+
 A trusted host can supply provider-specific launch environments through the
 `BLISS_GUIDANCE_PROVIDER_ENV_V1` process environment variable. Its JSON object
 maps native provider IDs to environment-variable maps; it is not part of the
