@@ -367,6 +367,7 @@ struct Session {
     returned_signals: u64,
     accepted_signals: u64,
     log_events_v1: Vec<Value>,
+    incomplete_edge_context: bool,
     disabled: bool,
 }
 
@@ -502,6 +503,7 @@ impl Session {
             returned_signals: 0,
             accepted_signals: 0,
             log_events_v1: Vec::new(),
+            incomplete_edge_context: false,
             disabled: false,
         })
     }
@@ -832,7 +834,29 @@ impl Session {
             .iter()
             .map(|entry| entry.channel.clone())
             .collect();
-        let batches = v3_score_batches(&state.reports, &context.scope, &selected);
+        // A newly selected bridge was not among the frozen prepare anchors.
+        // Never invent an edge or send a context the provider must reject.
+        // Use the independently negotiated global scope when available.
+        let incomplete_edge = context.scope == GuidanceScope::Edge
+            && bliss_playlist_guidance_spi::validate_v3_score_context(
+                &prepare,
+                &V3GuidanceRequest::Score {
+                    spi_version: V3_SPI_VERSION,
+                    request_id: request_id.to_owned(),
+                    context: context.clone(),
+                    candidates: Vec::new(),
+                },
+            )
+            .is_err();
+        if incomplete_edge {
+            self.incomplete_edge_context = true;
+        }
+        let scope = if incomplete_edge {
+            GuidanceScope::Global
+        } else {
+            context.scope.clone()
+        };
+        let batches = v3_score_batches(&state.reports, &scope, &selected);
         let reports = state.reports.clone();
         let limit = state
             .max_candidates_per_score
@@ -893,6 +917,27 @@ impl Session {
                 bliss_playlist_guidance_spi::decode_v3_request(&encoded)
                     .map_err(|error| format!("invalid v3 score request: {error}"))?;
                 let line = self.request_raw(&score)?;
+                if serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+                    .as_deref()
+                    == Some("error")
+                {
+                    return match serde_json::from_str::<GuidanceResponse>(&line) {
+                        Ok(GuidanceResponse::Error {
+                            provider_id,
+                            code,
+                            message,
+                            ..
+                        }) if provider_id
+                            .as_deref()
+                            .is_none_or(|id| id == self.configured_id) =>
+                        {
+                            Err(format!("provider error {code}: {message}"))
+                        }
+                        _ => Err("invalid v3 provider error response".into()),
+                    };
+                }
                 let response = bliss_playlist_guidance_spi::decode_v3_scores(&line)
                     .map_err(|error| format!("invalid v3 score response: {error}"))?;
                 bliss_playlist_guidance_spi::validate_v3_score_exchange(
@@ -1196,6 +1241,13 @@ impl GuidanceHost {
                         session.accepted_signals,
                         &session.log_events_v1,
                     );
+                    if session.incomplete_edge_context {
+                        if let Some(diagnostic) = self.diagnostics.iter_mut().rev().find(|item| {
+                            item.configured_id == session.configured_id && item.state == "prepared"
+                        }) {
+                            diagnostic.message = Some("Some transition context was not prepared; only available global guidance was used for those transitions".into());
+                        }
+                    }
                     signals.append(&mut values);
                 }
                 Err(message) => {
@@ -1469,6 +1521,149 @@ fn signal_family(signal: &GuidanceSignal) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    fn context_test_host() -> super::GuidanceHost {
+        use super::*;
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-context-provider.py");
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"context-provider", "program":"python", "args":[provider], "spi_version":3,
+            "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000
+        }))
+        .unwrap();
+        let policy = [GuidancePolicyEntry {
+            provider_id: "context-provider".into(),
+            channel: "similarity".into(),
+            weight: 0.5,
+            target_percent: None,
+        }];
+        let anchor: Anchor = serde_json::from_value(
+            serde_json::json!({"anchor_id":"original", "candidate_id":"original"}),
+        )
+        .unwrap();
+        let mut host = GuidanceHost::start(&[config]);
+        host.prepare("job", vec![anchor], &policy);
+        assert_eq!(host.diagnostics[0].state, "prepared");
+        host
+    }
+
+    #[test]
+    fn v3_dynamic_gap_uses_global_guidance_and_keeps_session_for_later_edges() {
+        use super::*;
+        let mut host = context_test_host();
+        let candidate: Candidate =
+            serde_json::from_value(serde_json::json!({"candidate_id":"candidate"})).unwrap();
+        let weights = GuidanceWeights::from_policy(&[GuidancePolicyEntry {
+            provider_id: "context-provider".into(),
+            channel: "similarity".into(),
+            weight: 0.5,
+            target_percent: None,
+        }]);
+        let index = BTreeMap::from([("candidate".to_owned(), 0)]);
+        let ctx = |right: &str| ScoreContext {
+            scope: GuidanceScope::Edge,
+            left_anchor_id: Some("original".into()),
+            right_anchor_id: Some(right.into()),
+            context_track_ids: vec!["original".into(), right.into()],
+        };
+        let gap = host.score(
+            "dynamic",
+            ctx("bliss-row-99"),
+            vec![candidate.clone()],
+            &weights,
+            &index,
+        );
+        assert_eq!(gap.applied, 1);
+        assert_eq!(
+            gap.contributions_by_candidate[&0][0].scope,
+            GuidanceScope::Global
+        );
+        assert_eq!(host.diagnostics[0].state, "prepared");
+        assert!(host.diagnostics[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("context"));
+        let next = host.score("later", ctx("original"), vec![candidate], &weights, &index);
+        assert_eq!(next.applied, 1);
+        assert_eq!(
+            next.contributions_by_candidate[&0][0].scope,
+            GuidanceScope::Edge
+        );
+    }
+
+    #[test]
+    fn v3_dynamic_gap_without_global_capability_is_neutral_and_keeps_session() {
+        use super::*;
+        let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/synthetic/guidance-v3-context-provider.py");
+        let config: GuidanceAddonConfig = serde_json::from_value(serde_json::json!({
+            "id":"context-provider", "program":"python", "args":[provider,"edge-only"], "spi_version":3,
+            "options":{}, "artifacts":[], "resources":[], "timeout_ms":5000
+        })).unwrap();
+        let policy = [GuidancePolicyEntry {
+            provider_id: "context-provider".into(),
+            channel: "similarity".into(),
+            weight: 0.5,
+            target_percent: None,
+        }];
+        let anchor: Anchor = serde_json::from_value(
+            serde_json::json!({"anchor_id":"original", "candidate_id":"original"}),
+        )
+        .unwrap();
+        let mut host = GuidanceHost::start(&[config]);
+        host.prepare("job", vec![anchor], &policy);
+        let candidate: Candidate =
+            serde_json::from_value(serde_json::json!({"candidate_id":"candidate"})).unwrap();
+        let weights = GuidanceWeights::from_policy(&policy);
+        let index = BTreeMap::from([("candidate".to_owned(), 0)]);
+        let ctx = |right: &str| ScoreContext {
+            scope: GuidanceScope::Edge,
+            left_anchor_id: Some("original".into()),
+            right_anchor_id: Some(right.into()),
+            context_track_ids: vec!["original".into(), right.into()],
+        };
+        let gap = host.score(
+            "dynamic",
+            ctx("bliss-row-99"),
+            vec![candidate.clone()],
+            &weights,
+            &index,
+        );
+        assert_eq!(gap.applied, 0);
+        assert_eq!(host.diagnostics[0].state, "prepared");
+        let next = host.score("later", ctx("original"), vec![candidate], &weights, &index);
+        assert_eq!(next.applied, 1);
+    }
+
+    #[test]
+    fn v3_provider_error_is_reported_as_protocol_error_not_score_json_error() {
+        use super::*;
+        let mut host = context_test_host();
+        let candidate: Candidate =
+            serde_json::from_value(serde_json::json!({"candidate_id":"candidate"})).unwrap();
+        let ctx = ScoreContext {
+            scope: GuidanceScope::Edge,
+            left_anchor_id: Some("original".into()),
+            right_anchor_id: Some("original".into()),
+            context_track_ids: vec![],
+        };
+        let weights = GuidanceWeights::default();
+        host.score(
+            "provider-error",
+            ctx,
+            vec![candidate],
+            &weights,
+            &BTreeMap::new(),
+        );
+        let failure = host
+            .diagnostics
+            .iter()
+            .find(|item| item.state == "failed")
+            .unwrap();
+        let message = failure.message.as_deref().unwrap();
+        assert!(message.contains("TEST_FAILURE"), "{message}");
+        assert!(message.contains("specific provider failure"), "{message}");
+    }
     #[test]
     fn missing_provider_proves_no_start_only_for_unique_v3_readers() {
         use super::*;
@@ -2470,6 +2665,34 @@ mod tests {
             expected.insert("library-signals-guidance");
         }
         assert_eq!(providers, expected);
+        // A selected spacing track was not present when these real providers
+        // prepared. The known source must still supply global similarity,
+        // and the live sessions must remain usable for the next edge.
+        let dynamic = host.score(
+            "combined-dynamic",
+            ScoreContext {
+                scope: GuidanceScope::Edge,
+                left_anchor_id: Some("seed".into()),
+                right_anchor_id: Some("bliss-row-99".into()),
+                context_track_ids: vec!["seed".into(), "bliss-row-99".into()],
+            },
+            candidates.clone(),
+            &GuidanceWeights::from_policy(&policies),
+            &index,
+        );
+        assert_eq!(
+            dynamic.observed,
+            if include_library { 4 } else { 2 },
+            "{:?}",
+            dynamic.diagnostics
+        );
+        assert!(dynamic.contributions_by_candidate[&0]
+            .iter()
+            .all(|item| item.scope == GuidanceScope::Global));
+        assert!(dynamic
+            .diagnostics
+            .iter()
+            .all(|item| item.state == "prepared"));
         let explanation_keys: BTreeSet<_> = batch.contributions_by_candidate[&0]
             .iter()
             .filter(|item| item.provider_id != "library-signals-guidance")
